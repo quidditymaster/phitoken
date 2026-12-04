@@ -24,6 +24,7 @@ def test_node_has_only_counts_and_children():
     node = phit.MarkovNode()
     assert node.N == 0
     assert node.terminal_count == 0
+    assert node.unrepresented == 0
     assert node.children == {}
     with pytest.raises(AttributeError):
         node.gamma = 1.0
@@ -70,7 +71,22 @@ def test_iter_and_count_nodes():
 
 def assert_consistent(root):
     for node in iter_nodes(root):
-        assert node.children_total() == node.continuation_count
+        assert node.children_total() + node.unrepresented == node.continuation_count
+
+
+def test_update_with_max_new_nodes_counts_unrepresented_continuations():
+    root = phit.MarkovNode()
+    assert root.update("abc", max_new_nodes=1) == 1
+    a = root.walk("a")
+    #"a" was created, the continuation "b" could not be
+    assert (root.N, a.N, a.terminal_count, a.unrepresented) == (1, 1, 0, 1)
+    assert a.children == {}
+    #existing paths are still counted with no budget
+    assert root.update("a", max_new_nodes=0) == 0
+    assert (a.N, a.terminal_count) == (2, 1)
+    assert root.update("x", max_new_nodes=0) == 0
+    assert (root.N, root.unrepresented) == (3, 1)
+    assert_consistent(root)
 
 
 def test_prune_subtree_by_count():
@@ -79,9 +95,9 @@ def test_prune_subtree_by_count():
     assert root.walk("ac") is None
     assert root.walk("d") is None
     assert root.walk("ab").N == 2
-    #removed counts are subtracted from every ancestor
-    assert root.walk("a").N == 2
-    assert root.N == 2
+    #counts of kept nodes are unchanged, removed counts become unrepresented
+    assert (root.walk("a").N, root.walk("a").unrepresented) == (3, 1)
+    assert (root.N, root.unrepresented) == (4, 1)
     assert_consistent(root)
 
 
@@ -89,7 +105,8 @@ def test_prune_subtree_by_count_removes_whole_subtrees():
     root = tree_from(["abc", "abd", "ab", "x"])
     assert prune_subtree_by_count(root, 4) == 5
     assert root.children == {}
-    assert root.N == 0
+    assert (root.N, root.unrepresented) == (4, 4)
+    assert_consistent(root)
 
 
 def test_prune_leaves():
@@ -98,30 +115,35 @@ def test_prune_leaves():
     assert root.walk("abd") is None
     assert root.walk("e") is None
     assert root.walk("abc").N == 2
-    assert (root.walk("ab").N, root.walk("ab").terminal_count) == (3, 1)
-    assert root.walk("a").N == 3
-    assert root.N == 3
+    ab = root.walk("ab")
+    assert (ab.N, ab.terminal_count, ab.unrepresented) == (4, 1, 1)
+    assert root.walk("a").N == 4
+    assert (root.N, root.unrepresented) == (5, 1)
     assert_consistent(root)
 
 
 def test_prune_leaves_only_removes_original_leaves():
     root = tree_from(["abc", "ab", "a", "a"])
     assert prune_leaves(root) == 1
-    #"ab" became a leaf with count 1 but is kept until the next call
+    #"ab" became a leaf but keeps its count of 2
     ab = root.walk("ab")
-    assert (ab.N, ab.terminal_count, ab.children) == (1, 1, {})
-    assert root.walk("a").N == 3
-    assert prune_leaves(root) == 1
+    assert (ab.N, ab.terminal_count, ab.unrepresented, ab.children) == (2, 1, 1, {})
+    assert prune_leaves(root) == 0
+    assert prune_leaves(root, max_count=2) == 1
     assert root.walk("ab") is None
-    assert root.N == 2
+    assert (root.N, root.walk("a").unrepresented) == (4, 2)
     assert_consistent(root)
 
 
-def test_prune_leaves_removes_nodes_whose_count_drops_to_zero():
-    root = tree_from(["abc", "d", "d"])
-    assert prune_leaves(root) == 3
-    assert list(root.children) == ["d"]
-    assert root.N == 2
+def test_pruning_conserves_counts():
+    root = tree_from(["abc", "abd", "d", "d", "abc", "ce"])
+    before = {path: root.walk(path).N for path in ["", "a", "d", "c"]}
+    prune_to_size(root, 3)
+    for path, count in before.items():
+        node = root.walk(path)
+        if node is not None:
+            assert node.N == count
+    assert root.N == 6
     assert_consistent(root)
 
 
@@ -129,7 +151,7 @@ def test_prune_leaves_max_count():
     root = tree_from(["a", "a", "b", "b", "b"])
     assert prune_leaves(root, max_count=2) == 1
     assert list(root.children) == ["b"]
-    assert root.N == 3
+    assert (root.N, root.unrepresented) == (5, 2)
 
 
 def test_prune_to_size():
@@ -145,7 +167,7 @@ def test_prune_to_size_raises_threshold_when_no_leaf_has_count_one():
     root = tree_from(["a"]*5 + ["b"]*3)
     assert prune_to_size(root, 2) == 1
     assert list(root.children) == ["a"]
-    assert root.N == 5
+    assert (root.N, root.unrepresented) == (8, 3)
     with pytest.raises(ValueError):
         prune_to_size(root, 0)
 
@@ -154,7 +176,7 @@ def test_prune_to_size_down_to_root():
     root = tree_from(["abc", "abc", "d"])
     prune_to_size(root, 1)
     assert root.children == {}
-    assert root.N == 0
+    assert (root.N, root.unrepresented) == (3, 3)
 
 
 #################
@@ -321,6 +343,45 @@ def test_interpolated_probs_sum_to_one(discount, concentration):
         assert sum(est.prob(context, s) for s in alphabet) == pytest.approx(1.0)
 
 
+def pruned_tree():
+    model = phit.MarkovModel(subsequence_sampler=phit.SlidingWindowSampler(width=4))
+    model.update("abracadabra cadabra abba dabba doo")
+    prune_to_size(model.root, 25)
+    assert any(node.unrepresented for node in iter_nodes(model.root))
+    return model.root
+
+
+@pytest.mark.parametrize("make_estimator", [
+    lambda root: phit.InterpolatedEstimator(root),
+    lambda root: phit.InterpolatedEstimator(root, discount=0.0, concentration=0.5),
+    lambda root: phit.LongestMatchingPrefixEstimator(root, smoothing=0.5),
+])
+def test_probs_sum_to_one_with_unrepresented_counts(make_estimator):
+    root = pruned_tree()
+    alphabet = list(root.children)
+    est = make_estimator(root)
+    for context in ["", "a", "ab", "abr", "dab", "o", "q"]:
+        assert sum(est.prob(context, s) for s in alphabet) == pytest.approx(1.0)
+
+
+def test_unrepresented_mass_goes_to_the_shorter_context():
+    #"a" was followed by "b" 3 times and by something pruned 3 times
+    root = tree_from(["ab"]*3 + ["ac"]*3 + ["c"]*10)
+    prune_subtree_by_count(root, 4)
+    est = phit.InterpolatedEstimator(root, discount=0.0, concentration=1.0)
+    #c is common at the root, so it should still be likely after "a"
+    assert est.prob("a", "c") > 0.3
+
+
+def test_childless_context_is_not_used():
+    root = tree_from(["ab", "ab", "b", "c"])
+    prune_subtree_by_count(root.walk("a"), 3)
+    #"a" now has only unrepresented continuations
+    assert root.walk("a").children == {}
+    est = phit.LongestMatchingPrefixEstimator(root)
+    assert est.context_node(["a"], 1) is root
+
+
 def test_interpolated_with_vocab_size_leaves_mass_for_unseen_symbols():
     root = tree_from(["ab", "ab", "ac", "b", "c"])
     est = phit.InterpolatedEstimator(root, vocab_size=5)
@@ -433,31 +494,85 @@ def test_models_can_share_a_root():
     assert smooth_probs != rough_probs
 
 
-def test_model_max_nodes_bounds_tree_size():
+TEXT = "the quick brown fox jumps over the lazy dog "*20
+
+
+def test_model_max_nodes_freezes_tree_without_losing_counts():
+    model = phit.MarkovModel(subsequence_sampler=phit.SlidingWindowSampler(width=4), max_nodes=20)
+    model.update(TEXT)
+    assert count_subtree_nodes(model.root) == 20
+    assert model.n_nodes == 20
+    #every window is counted at the root even though most nodes are missing
+    assert model.root.N == len(TEXT)
+    assert_consistent(model.root)
+    est = phit.InterpolatedEstimator(model.root, vocab_size=len(set(TEXT)))
+    for context in ["", "th", "the qu"]:
+        assert sum(est.prob(context, s) for s in set(TEXT)) == pytest.approx(1.0)
+
+
+def test_model_max_nodes_does_not_prune(monkeypatch):
+    import phitoken.markov as markov
+    monkeypatch.setattr(markov, "prune_to_size", lambda *a, **k: pytest.fail("pruned"))
     model = phit.MarkovModel(max_nodes=20)
-    text = "the quick brown fox jumps over the lazy dog "*20
-    model.update(text)
-    assert count_subtree_nodes(model.root) <= 20
+    model.update(TEXT)
+    assert count_subtree_nodes(model.root) == 20
+
+
+def test_model_prune_threshold_grows_until_max_nodes(monkeypatch):
+    import phitoken.markov as markov
+    thresholds = []
+    original = markov.prune_to_size
+    def recording_prune(root, max_nodes, n_nodes=None):
+        thresholds.append(max_nodes)
+        return original(root, max_nodes, n_nodes)
+    monkeypatch.setattr(markov, "prune_to_size", recording_prune)
+    model = phit.MarkovModel(
+        subsequence_sampler=phit.SlidingWindowSampler(width=5),
+        prune_threshold=10,
+        growth_factor=2.0,
+        max_nodes=100,
+    )
+    model.update(TEXT*3)
+    assert thresholds == [10, 20, 40, 80]
+    assert model.prune_threshold is None
+    assert count_subtree_nodes(model.root) <= 100
+    assert model.n_nodes == count_subtree_nodes(model.root)
+    assert model.root.N == 3*len(TEXT)
+    assert_consistent(model.root)
+
+
+def test_model_prune_threshold_without_max_nodes_keeps_growing():
+    model = phit.MarkovModel(
+        subsequence_sampler=phit.SlidingWindowSampler(width=5),
+        prune_threshold=10,
+        growth_factor=1.5,
+    )
+    model.update(TEXT)
+    assert model.prune_threshold > 10
     assert model.n_nodes == count_subtree_nodes(model.root)
     assert_consistent(model.root)
-    est = phit.InterpolatedEstimator(model.root)
-    alphabet = list(model.root.children)
-    for context in ["", "th", "the qu"]:
-        assert sum(est.prob(context, s) for s in alphabet) == pytest.approx(1.0)
 
 
-def test_model_without_max_nodes_does_not_prune():
+def test_model_prune_threshold_above_max_nodes_is_ignored():
+    model = phit.MarkovModel(max_nodes=20, prune_threshold=50)
+    assert model.prune_threshold is None
+
+
+def test_model_without_limits_does_not_track_size():
     model = phit.MarkovModel()
-    text = "the quick brown fox jumps over the lazy dog "*20
-    model.update(text)
+    model.update(TEXT)
     assert model.n_nodes is None
     assert count_subtree_nodes(model.root) > 20
     assert_consistent(model.root)
 
 
-def test_model_bad_max_nodes():
+def test_model_bad_size_arguments():
     with pytest.raises(ValueError):
         phit.MarkovModel(max_nodes=0)
+    with pytest.raises(ValueError):
+        phit.MarkovModel(prune_threshold=0)
+    with pytest.raises(ValueError):
+        phit.MarkovModel(prune_threshold=10, growth_factor=1.0)
 
 
 def test_readme_style_cell_slicing():
