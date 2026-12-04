@@ -1,0 +1,197 @@
+import json
+import random
+import zipfile
+
+import pytest
+
+import phitoken as phit
+from benchmarks import data as bench_data
+from benchmarks import runner
+from benchmarks.configs import CONFIGS, interpolated
+from benchmarks.spec import SpecError, build, resolve, spec_hash
+
+
+def sample_bytes(n, seed=0):
+    rng = random.Random(seed)
+    words = [bytes(rng.choice(b"abcdefgh") for _ in range(rng.randint(1, 6))) for _ in range(40)]
+    out = b""
+    while len(out) < n:
+        out += rng.choice(words) + rng.choice([b" ", b"\n", b"<tag>"])
+    return out[:n]
+
+
+#################
+# specs
+
+def test_resolve_fills_in_every_default():
+    resolved = resolve(interpolated(3))
+    counter = resolved["args"]["counter"]
+    assert counter["class"] == "phitoken.markov.SuffixCounter"
+    assert counter["args"]["max_depth"] == 4
+    assert counter["args"]["node_class"] == {"import": "phitoken.markov.MarkovNode"}
+    assert counter["args"]["max_nodes"] is None
+    estimator = resolved["args"]["estimator"]["args"]
+    assert estimator["root"] == {"ref": "counter.root"}
+    assert estimator["max_context"] is None
+    #resolving is idempotent
+    assert resolve(resolved) == resolved
+
+
+def test_spec_hash_tracks_arguments_and_classes():
+    base = spec_hash(resolve(interpolated(3)))
+    assert spec_hash(resolve(interpolated(3))) == base
+    assert spec_hash(resolve(interpolated(3, discount=0.5))) != base
+    assert spec_hash(resolve(interpolated(4))) != base
+    other_estimator = interpolated(3)
+    other_estimator["args"]["estimator"] = {
+        "class": "phitoken.markov.LongestMatchingPrefixEstimator",
+        "args": {"root": {"ref": "counter.root"}, "vocab_size": 256},
+    }
+    assert spec_hash(resolve(other_estimator)) != base
+
+
+def test_build_wires_refs():
+    model = build(resolve(interpolated(2)))
+    assert isinstance(model, phit.StreamingMarkovModel)
+    assert model.estimator.root is model.counter.root
+    assert model.counter.max_depth == 3
+
+
+@pytest.mark.parametrize("bad", [
+    {"class": "phitoken.markov.SuffixCounter", "args": {}},
+    {"class": "phitoken.markov.SuffixCounter", "args": {"max_depth": 2, "colour": "red"}},
+    {"class": "phitoken.markov.NoSuchThing"},
+    {"class": "phitoken.markov.SuffixCounter", "args": {"max_depth": {"weird": 1}}},
+])
+def test_bad_specs(bad):
+    with pytest.raises(SpecError):
+        resolve(bad)
+
+
+def test_ref_to_something_not_built_yet():
+    with pytest.raises(SpecError):
+        build({"class": "phitoken.markov.InterpolatedEstimator", "args": {"root": {"ref": "counter.root"}}})
+
+
+@pytest.mark.parametrize("label", sorted(CONFIGS))
+def test_every_config_resolves_and_builds(label):
+    model = build(resolve(CONFIGS[label]))
+    assert hasattr(model, "process") and hasattr(model, "next_distribution")
+
+
+#################
+# scoring
+
+@pytest.mark.parametrize("label", ["order0-kt", "interp-o3", "longest-o4"])
+def test_run_model_record(label):
+    data = sample_bytes(5000)
+    record = runner.run_model(
+        label, CONFIGS[label], data=data, chunk_size=1024, check_every=97,
+        save_per_byte=False, log=lambda *a: None,
+    )
+    assert record["model"]["spec"] == resolve(CONFIGS[label])
+    assert record["checks"]["n"] == len(range(97//2, len(data), 97))
+    assert record["checks"]["max_norm_error"] < 1e-9
+    assert len(record["chunks"]["bits"]) == 5
+    assert sum(record["chunks"]["bits"]) == pytest.approx(record["summary"]["total_bits"])
+    assert record["checkpoints"]["bytes"] == [len(data)]
+    assert 0 < record["summary"]["bits_per_byte"] < 8.5
+    json.dumps(record)
+
+
+def test_chunking_and_checks_do_not_change_the_bits():
+    data = sample_bytes(6000, seed=1)
+    totals = set()
+    for chunk_size, check_every in [(64, 0), (1000, 13), (6000, 500)]:
+        model = build(resolve(interpolated(4)))
+        per_byte, _, _ = runner.score_model(model, data, chunk_size, check_every)
+        totals.add(float(per_byte.sum()))
+    assert len(totals) == 1
+
+
+class Unnormalized(object):
+    def process(self, seq):
+        return [0.5 for _ in seq]
+
+    def next_distribution(self, symbols):
+        return [0.5 for _ in symbols]
+
+    def stats(self):
+        return {}
+
+
+class LearnsBeforePredicting(object):
+    def __init__(self):
+        self.inner = build(resolve(interpolated(2)))
+
+    def process(self, seq):
+        probs = []
+        for symbol in seq:
+            self.inner.update(symbol)
+            probs.append(self.inner.prob(symbol))
+        return probs
+
+    def next_distribution(self, symbols):
+        return self.inner.next_distribution(symbols)
+
+    def stats(self):
+        return {}
+
+
+@pytest.mark.parametrize("model", [Unnormalized(), LearnsBeforePredicting()])
+def test_checks_catch_bad_models(model):
+    with pytest.raises(runner.BenchmarkError):
+        runner.score_model(model, sample_bytes(3000), 512, 100)
+
+
+def test_parse_and_format_sizes():
+    assert runner.parse_size("8MiB") == 8*2**20
+    assert runner.parse_size("64KiB") == 2**16
+    assert runner.parse_size("1e6") == 10**6
+    assert runner.parse_size("2M") == 2*10**6
+    assert runner.format_size(2**23) == "8MiB"
+    assert runner.checkpoints(2**18) == [2**16, 2**17, 2**18]
+    assert runner.checkpoints(300000) == [2**16, 2**17, 2**18, 300000]
+
+
+#################
+# data and results files
+
+@pytest.fixture
+def fake_dataset(tmp_path, monkeypatch):
+    payload = sample_bytes(50000, seed=2)
+    monkeypatch.setenv("PHITOKEN_DATA", str(tmp_path / "cache"))
+    monkeypatch.setitem(bench_data.DATASETS, "fake", {
+        "url": None, "archive": "fake.zip", "member": "fake", "size": len(payload),
+    })
+    monkeypatch.setattr(bench_data, "CHECKSUMS_PATH", tmp_path / "checksums.json")
+    (tmp_path / "cache").mkdir()
+    with zipfile.ZipFile(tmp_path / "cache" / "fake.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("fake", payload)
+    return payload
+
+
+def test_load_streams_slices_and_pins_hashes(fake_dataset, tmp_path):
+    assert bench_data.load("fake", 1000, 2000) == fake_dataset[1000:3000]
+    pinned = json.loads((tmp_path / "checksums.json").read_text())
+    assert list(pinned) == ["fake[1000:3000]"]
+    #a second load checks against the pinned hash
+    assert bench_data.load("fake", 1000, 2000) == fake_dataset[1000:3000]
+    pinned["fake[1000:3000]"] = "0"*64
+    (tmp_path / "checksums.json").write_text(json.dumps(pinned))
+    with pytest.raises(bench_data.DataError):
+        bench_data.load("fake", 1000, 2000)
+    with pytest.raises(bench_data.DataError):
+        bench_data.load("fake", 49000, 2000)
+
+
+def test_records_go_to_local_file_when_code_is_dirty(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "RESULTS_DIR", tmp_path)
+    record = {"kind": "model", "code": {"dirty": True}, "bench": {"dataset": "fake"}, "time": "t", "run_id": "r"}
+    assert runner.append_record(record) == tmp_path / "local" / "fake.jsonl"
+    record = dict(record, code={"dirty": False})
+    assert runner.append_record(record) == tmp_path / "fake.jsonl"
+    compressor = dict(record, kind="compressor", code={"dirty": True})
+    assert runner.append_record(compressor) == tmp_path / "fake.jsonl"
+    assert len(runner.read_records("fake")) == 3
+    assert len(runner.read_records("fake", include_local=False)) == 2

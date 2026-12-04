@@ -17,6 +17,9 @@ htmlcov/
 # Jupyter
 .ipynb_checkpoints/
 
+# Benchmark results from uncommitted code
+benchmarks/results/local/
+
 # Local virtual environments
 .venv/
 venv/

@@ -1,0 +1,118 @@
+"""python -m benchmarks {fetch,list,run,baselines,compare} ..."""
+import argparse
+import multiprocessing
+import sys
+
+from . import baselines, data
+from .compare import comparison_table
+from .configs import CONFIGS
+from .runner import BenchmarkError, append_record, parse_size, run_and_record
+from .spec import canonical_json, resolve, spec_hash
+
+
+def cmd_fetch(args):
+    data.fetch(args.dataset)
+    data.load(args.dataset, args.offset, args.length)
+    print("slice {} ok".format(data.slice_key(args.dataset, args.offset, args.length)))
+
+
+def cmd_list(args):
+    for label, spec in CONFIGS.items():
+        resolved = resolve(spec)
+        print("{:<32} {}".format(label, spec_hash(resolved)[:12]))
+        if args.verbose:
+            print("    " + canonical_json(resolved))
+
+
+def cmd_run(args):
+    labels = list(CONFIGS) if args.labels == ["all"] else args.labels
+    unknown = [label for label in labels if label not in CONFIGS]
+    if unknown:
+        sys.exit("unknown configs {}, see: python -m benchmarks list".format(unknown))
+    #check the data (and pin its hash) once before starting
+    data.load(args.dataset, args.offset, args.length)
+    run_kwargs = dict(
+        dataset=args.dataset, offset=args.offset, length=args.length, chunk_size=args.chunk,
+        check_every=args.check_every, save_per_byte=args.cache_log_probs,
+    )
+    failures = 0
+    #a fresh process per config, so the recorded memory use is that config's alone
+    context = multiprocessing.get_context("spawn")
+    with context.Pool(processes=args.jobs, maxtasksperchild=1) as pool:
+        pending = {
+            label: pool.apply_async(run_and_record, (label, CONFIGS[label], run_kwargs, args.local))
+            for label in labels
+        }
+        for label, result in pending.items():
+            try:
+                label, run_id, bpb, path = result.get()
+                print("recorded {} {} {:.4f} bits/byte -> {}".format(label, run_id, bpb, path))
+            except BenchmarkError as error:
+                failures += 1
+                print("FAILED {}: {}".format(label, error))
+    if failures:
+        sys.exit(1)
+
+
+def cmd_baselines(args):
+    compressors = baselines.available()
+    if args.labels:
+        compressors = {label: compressors[label] for label in args.labels}
+    payload = data.load(args.dataset, args.offset, args.length)
+    for label in compressors:
+        record = baselines.run_compressor(label, args.dataset, args.offset, args.length, data=payload)
+        print("recorded {} -> {}".format(label, append_record(record, force_local=args.local)))
+
+
+def cmd_compare(args):
+    print(comparison_table(args.dataset, args.offset, args.length, args.keys, not args.committed_only))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m benchmarks", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_data_args(p):
+        p.add_argument("--dataset", default="enwik9", choices=sorted(data.DATASETS))
+        p.add_argument("--offset", type=parse_size, default=0)
+        p.add_argument("--length", type=parse_size, default=8*2**20, help="default 8MiB")
+
+    p = sub.add_parser("fetch", help="download the data and check (or pin) its hashes")
+    add_data_args(p)
+    p.set_defaults(func=cmd_fetch)
+
+    p = sub.add_parser("list", help="list the configs")
+    p.add_argument("-v", "--verbose", action="store_true", help="print the resolved specs")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("run", help="run configs and record the results")
+    p.add_argument("labels", nargs="+", help="config labels, or 'all'")
+    add_data_args(p)
+    p.add_argument("--chunk", type=parse_size, default=2**16, help="bytes per recorded chunk")
+    p.add_argument("--check-every", type=parse_size, default=4096)
+    p.add_argument("-j", "--jobs", type=int, default=1, help="configs to run in parallel")
+    p.add_argument("--local", action="store_true", help="record in the git ignored results file")
+    p.add_argument(
+        "--cache-log-probs", action="store_true",
+        help="save each byte's cost (-log2 p, float32) to ~/.cache/phitoken/runs/<run_id>.npy",
+    )
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("baselines", help="run the standard compressors")
+    p.add_argument("labels", nargs="*", help="compressor labels, default all available")
+    add_data_args(p)
+    p.add_argument("--local", action="store_true")
+    p.set_defaults(func=cmd_baselines)
+
+    p = sub.add_parser("compare", help="table of recorded runs")
+    p.add_argument("keys", nargs="*", help="labels or run_id prefixes, default the latest run of every label")
+    add_data_args(p)
+    p.add_argument("--committed-only", action="store_true")
+    p.set_defaults(func=cmd_compare)
+
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
