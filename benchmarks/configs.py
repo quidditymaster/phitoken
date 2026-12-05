@@ -68,6 +68,11 @@ CONFIGS = {
     "interp-o4": interpolated(4),
     "interp-o6": interpolated(6),
     "interp-o8": interpolated(8),
+    #Tuned parameters go in the configs (and labels), not the defaults, since
+    #the best values depend on the order, the data, its length and the size
+    #limit. This is the best of a discount x concentration grid for uncapped
+    #order 6 on enwik9[0:1MiB], confirmed on enwik9[0:8MiB].
+    "interp-o6-d0.3-c16": interpolated(6, discount=0.3, concentration=16.0),
     "interp-o4-cap1M": interpolated(4, **CAP_1M),
     "interp-o6-cap1M": interpolated(6, **CAP_1M),
     "interp-o8-cap1M": interpolated(8, **CAP_1M),
