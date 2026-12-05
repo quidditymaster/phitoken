@@ -4,7 +4,7 @@ import multiprocessing
 import sys
 
 from . import baselines, data
-from .compare import comparison_table
+from .compare import DEFAULT_SPEED_PENALTY, DEFAULT_TIME_BUDGET, comparison_table
 from .configs import CONFIGS
 from .runner import BenchmarkError, append_record, parse_size, run_and_record
 from .spec import canonical_json, resolve, spec_hash
@@ -65,7 +65,10 @@ def cmd_baselines(args):
 
 
 def cmd_compare(args):
-    print(comparison_table(args.dataset, args.offset, args.length, args.keys, not args.committed_only))
+    print(comparison_table(
+        args.dataset, args.offset, args.length, args.keys, not args.committed_only,
+        speed_penalty=args.speed_penalty, time_budget=args.time_budget, sort_by=args.sort,
+    ))
 
 
 def main(argv=None):
@@ -108,6 +111,16 @@ def main(argv=None):
     p.add_argument("keys", nargs="*", help="labels or run_id prefixes, default the latest run of every label")
     add_data_args(p)
     p.add_argument("--committed-only", action="store_true")
+    p.add_argument(
+        "--speed-penalty", type=float, default=DEFAULT_SPEED_PENALTY,
+        help="bits/byte gained per doubling of the data a model runs through, used to trade "
+             "speed against bits/byte (default %(default)s)",
+    )
+    p.add_argument(
+        "--time-budget", type=float, default=DEFAULT_TIME_BUDGET,
+        help="seconds of running the speed adjusted bits/byte is for (default %(default)s)",
+    )
+    p.add_argument("--sort", choices=["bits", "speed-adjusted"], default="bits")
     p.set_defaults(func=cmd_compare)
 
     args = parser.parse_args(argv)

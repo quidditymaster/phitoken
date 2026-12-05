@@ -20,6 +20,33 @@ Each byte is predicted from all the bytes before it, then learned. Its cost is
 would compress the data to. `compare` shows the cumulative bits/byte at
 power-of-two checkpoints, which is the learning curve.
 
+The `±1σ` column is a rough uncertainty of the full-length bits/byte: the
+standard deviation of the bits/byte of the 64KiB chunks divided by the square
+root of the number of chunks. Bytes are strongly correlated with their
+neighbours, so per-byte statistics would understate it badly; chunks are
+nearly independent of each other. It is a measure of how much the score
+depends on the particular text, not run-to-run noise (runs are
+deterministic). Differences between configs much smaller than it may not
+hold on other data.
+
+There is far more data than we benchmark on, and models get better the more
+they see, so speed trades off directly against bits/byte. The `@600s` column
+is a rough estimate of the cumulative bits/byte a model would reach in a
+fixed time instead of on a fixed amount of data, assuming its speed stays
+the same and its cumulative bits/byte keeps dropping by the same amount for
+every doubling of the data:
+
+    bits/byte + slope*log2(seconds/time_budget)
+
+`slope` is the run's own drop over its last doubling of the data (the
+`drop/2x` column), clipped to between 0 and `--speed-penalty` (default 0.075
+bits/byte), so models which have stopped learning, like the compressors with
+their fixed windows, get little credit for being fast. The time budget
+(`--time-budget`, default 600 seconds) is the time the estimate is for.
+Timings depend on what else was running, so treat small differences in this
+column with suspicion.
+`compare --sort speed-adjusted` orders the table by it.
+
 A run is rejected and not recorded if
 
 - the model's distribution over all 256 byte values doesn't sum to 1

@@ -99,6 +99,41 @@ def test_run_model_record(label):
     json.dumps(record)
 
 
+def test_bits_per_byte_error():
+    from benchmarks.compare import bits_per_byte_error
+    record = {"bench": {"length": 10, "chunk_size": 4}, "chunks": {"bits": [8.0, 16.0, 6.0]}}
+    #chunk rates 2, 4 and 3 (the last chunk is 2 bytes), sample sd 1
+    assert bits_per_byte_error(record) == pytest.approx(1/3**0.5)
+    assert bits_per_byte_error({"bench": {"length": 10, "chunk_size": 10}, "chunks": {"bits": [5.0]}}) is None
+    assert bits_per_byte_error({"bench": {"length": 10}}) is None
+
+
+def test_speed_adjusted_bits_per_byte():
+    from benchmarks.compare import last_doubling_drop, speed_adjusted_bpb
+
+    def record(half_bits, seconds=40.0):
+        return {
+            "bench": {"length": 8},
+            "summary": {"bits_per_byte": 2.0, "seconds": seconds},
+            "checkpoints": {"bytes": [4, 8], "bits": [half_bits, 16.0]},
+        }
+
+    #own drop 0.05 per doubling, under the penalty
+    assert last_doubling_drop(record(8.2)) == pytest.approx(0.05)
+    assert speed_adjusted_bpb(record(8.2), 0.1, 10.0) == pytest.approx(2.1)
+    assert speed_adjusted_bpb(record(8.2), 0.1, 40.0) == pytest.approx(2.0)
+    assert speed_adjusted_bpb(record(8.2), 0.1, 160.0) == pytest.approx(1.9)
+    #own drop 0.5, clipped to the penalty
+    assert speed_adjusted_bpb(record(10.0), 0.1, 160.0) == pytest.approx(1.8)
+    #getting worse, no credit for speed
+    assert speed_adjusted_bpb(record(7.0), 0.1, 160.0) == pytest.approx(2.0)
+    #no checkpoint at half the length, the penalty
+    no_half = record(8.2)
+    no_half["checkpoints"] = {"bytes": [8], "bits": [16.0]}
+    assert speed_adjusted_bpb(no_half, 0.1, 160.0) == pytest.approx(1.8)
+    assert speed_adjusted_bpb({"summary": {"bits_per_byte": 2.0, "seconds": None}}) is None
+
+
 def test_chunking_and_checks_do_not_change_the_bits():
     data = sample_bytes(6000, seed=1)
     totals = set()
