@@ -104,7 +104,7 @@ def cmd_tune(args):
     widths = [max(len(row[i]) for row in [header] + rows) for i in range(len(header))]
     for row in [header] + rows:
         print("  ".join(cell.rjust(widths[i]) for i, cell in enumerate(row)))
-    print("recorded {} runs in the tuning results ({}-tuning.jsonl)".format(len(results), args.dataset))
+    print("recorded {} runs in results/local/{}-tuning.jsonl".format(len(results), args.dataset))
 
 
 def cmd_baselines(args):

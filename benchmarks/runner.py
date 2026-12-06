@@ -480,8 +480,10 @@ def depends_on_code(record):
 def append_record(record, force_local=False, tuning=False):
     """Append a record to the committed results file, or to the local
     (git ignored) one if the code it depends on has uncommitted changes.
-    With tuning, to the file of estimator tuning runs. Returns the path."""
-    local = force_local or (record["code"]["dirty"] and depends_on_code(record))
+    With tuning, to the file of estimator tuning runs, which is always the
+    local one: grids produce many records, too many to commit. Returns the
+    path."""
+    local = tuning or force_local or (record["code"]["dirty"] and depends_on_code(record))
     path = results_path(record["bench"]["dataset"], local, tuning)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as f:

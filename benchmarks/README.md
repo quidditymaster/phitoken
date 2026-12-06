@@ -87,8 +87,9 @@ scores points in parallel (forked workers share the trained tree). Configs
 in which something used in training refers to the estimator, such as the
 entropy pruner, are refused. Each point is recorded with the spec it
 corresponds to, the same bits a train-test run of that spec from scratch
-gives, in `results/<dataset>-tuning.jsonl` (with a `tuning` field and the
-shared training time), which `compare` doesn't read.
+gives, in `results/local/<dataset>-tuning.jsonl` (with a `tuning` field and
+the shared training time). Grids produce many records, so they are never
+committed, and `compare` doesn't read them.
 
 ## Records
 
