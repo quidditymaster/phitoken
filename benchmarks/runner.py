@@ -222,20 +222,32 @@ def score_train_test(model, train, test, chunk_size=2**16, check_every=4096, log
 
 
 def _git(*args):
+    """git's output, with only trailing newlines removed (leading spaces are
+    part of git status --porcelain lines)."""
     return subprocess.run(
         ["git", *args], cwd=REPO_ROOT, capture_output=True, text=True, check=True
-    ).stdout.strip()
+    ).stdout.rstrip("\n")
+
+
+#files which change while benchmarking without changing what is benchmarked:
+#the results, and the data hashes pinned the first time a slice is loaded
+NOT_CODE = ("benchmarks/results", "benchmarks/checksums.json")
+
+
+def changed_files(porcelain):
+    """The paths in git status --porcelain output (the new path of a rename)."""
+    return [line[3:].split(" -> ")[-1] for line in porcelain.splitlines() if line.strip()]
 
 
 def code_info():
     """The commit the code is at and whether anything other than the
-    results differs from it."""
+    results and data hashes differs from it."""
     try:
         commit = _git("rev-parse", "HEAD")
-        changes = _git("status", "--porcelain", "--", ".", ":(exclude)benchmarks/results")
+        changes = _git("status", "--porcelain", "--", ".", *[":(exclude){}".format(p) for p in NOT_CODE])
     except (OSError, subprocess.CalledProcessError):
         return {"commit": None, "dirty": True, "changed_files": []}
-    changed = [line[3:] for line in changes.splitlines()]
+    changed = changed_files(changes)
     return {"commit": commit, "dirty": bool(changed), "changed_files": changed[:50]}
 
 

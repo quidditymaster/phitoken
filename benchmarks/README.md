@@ -89,7 +89,9 @@ One JSON line per run in `results/<dataset>.jsonl`, committed to the repo:
   `checks`, `env`.
 
 Runs of uncommitted code go to `results/local/` (git ignored) instead, so
-every committed record can be reproduced from its commit. Compressor runs
+every committed record can be reproduced from its commit. The results and
+`checksums.json` (where the hash of each new slice is pinned the first time
+it is loaded) don't count as code changes. Compressor runs
 don't depend on the code and always go to the committed file. A re-run of an
 unchanged spec at a new commit should give exactly the same bits; `compare`
 flags it if it doesn't.

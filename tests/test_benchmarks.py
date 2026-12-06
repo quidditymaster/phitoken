@@ -174,6 +174,14 @@ def test_train_test_slices_must_not_overlap():
         )
 
 
+def test_changed_files_keeps_the_first_character():
+    porcelain = " M benchmarks/runner.py\nM  phitoken/markov.py\n?? new.py\nR  old.py -> moved.py"
+    assert runner.changed_files(porcelain) == [
+        "benchmarks/runner.py", "phitoken/markov.py", "new.py", "moved.py",
+    ]
+    assert runner.changed_files("") == []
+
+
 def test_speed_adjusted_bits_per_byte():
     from benchmarks.compare import last_doubling_drop, speed_adjusted_bpb
 
