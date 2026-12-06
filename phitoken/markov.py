@@ -457,6 +457,35 @@ def matching_context_nodes(root, seq, end, max_context=None):
     return nodes
 
 
+def iter_context_nodes(root, seq, max_context=None):
+    """matching_context_nodes(root, seq, i, max_context) for each position i
+    of seq in turn, found incrementally: the nodes of the suffixes ending at
+    i are the children of those ending at i - 1, so each position costs
+    O(context length) instead of a walk from the root for every length."""
+    #suffix_nodes[k] is the node for the suffix of length k + 1, up to the
+    #first suffix which is not in the tree
+    suffix_nodes = []
+    for symbol in seq:
+        nodes = [root]
+        for node in suffix_nodes:
+            if not node.children:
+                break
+            nodes.append(node)
+        yield nodes
+        next_nodes = []
+        child = root.children.get(symbol) if max_context != 0 else None
+        if child is not None:
+            next_nodes.append(child)
+            for node in suffix_nodes:
+                if (max_context is not None) and len(next_nodes) >= max_context:
+                    break
+                child = node.children.get(symbol)
+                if child is None:
+                    break
+                next_nodes.append(child)
+        suffix_nodes = next_nodes
+
+
 def ney_discount(root):
     """Ney's estimate of the absolute discount, n1/(n1 + 2*n2), where n1 and
     n2 are the numbers of nodes below root (root itself excluded) with
@@ -654,8 +683,8 @@ class LongestMatchingPrefixEstimator(object):
 
     def calc_probs(self, seq):
         return [
-            self.symbol_prob(self.context_node(seq, i), seq[i])
-            for i in range(len(seq))
+            self.symbol_prob(nodes[-1], symbol)
+            for nodes, symbol in zip(iter_context_nodes(self.root, seq, self.max_context), seq)
         ]
 
     #the interface used by leaf_removal_costs, see InterpolatedEstimator
@@ -1025,8 +1054,8 @@ class InterpolatedEstimator(object):
 
     def calc_probs(self, seq):
         return [
-            self.symbol_prob(self.context_nodes(seq, i), seq[i])
-            for i in range(len(seq))
+            self.symbol_prob(nodes, symbol)
+            for nodes, symbol in zip(iter_context_nodes(self.root, seq, self.max_context), seq)
         ]
 
     def removal_costs(self, levels, depth, node, vocab_size=None):
@@ -1285,7 +1314,25 @@ class MarkovModel(_SizeLimited):
         return n_created
 
     def calc_probs(self, seq):
+        """The probability of each symbol of seq given the symbols of seq
+        before it, without learning anything."""
         return self.probability_estimator.calc_probs(seq)
+
+    #the interface of the batch (train, then test) benchmarks
+
+    def train(self, seq):
+        """Count seq, see update."""
+        self.update(seq)
+
+    def distribution(self, seq, end, symbols):
+        """The probability of each of symbols coming after seq[:end]."""
+        estimator = self.probability_estimator
+        context_nodes = matching_context_nodes(self.root, seq, end, getattr(estimator, "max_context", None))
+        return estimator.probs_from_context_nodes(context_nodes, list(symbols))
+
+    def stats(self):
+        n_nodes = self.n_nodes if self.n_nodes is not None else count_subtree_nodes(self.root)
+        return {"nodes": n_nodes}
 
 
 class SuffixCounter(_SizeLimited):
@@ -1471,6 +1518,24 @@ class StreamingMarkovModel(object):
             probs.append(prob_fn(counter.context_nodes(max_context), symbol))
             counter.update(symbol)
         return probs
+
+    #the batch (train, then test) interface, see MarkovModel
+
+    def train(self, seq):
+        """Count every symbol of seq, without predicting them."""
+        update = self.counter.update
+        for symbol in seq:
+            update(symbol)
+
+    def calc_probs(self, seq):
+        """The probability of each symbol of seq given the symbols of seq
+        before it, without learning anything."""
+        return self.estimator.calc_probs(seq)
+
+    def distribution(self, seq, end, symbols):
+        """The probability of each of symbols coming after seq[:end]."""
+        context_nodes = matching_context_nodes(self.root, seq, end, self.estimator.max_context)
+        return self.estimator.probs_from_context_nodes(context_nodes, list(symbols))
 
     def stats(self):
         return {"nodes": self.counter.n_nodes}

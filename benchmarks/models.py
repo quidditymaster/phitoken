@@ -8,7 +8,17 @@ A benchmarked model needs
                                next symbol, without learning anything
     stats()                    a dict of numbers worth recording, e.g. nodes
 
-phitoken.StreamingMarkovModel has all three.
+phitoken.StreamingMarkovModel has all three. The train-test protocol needs
+
+    train(seq)                    learn seq
+    calc_probs(seq)               the probability of each symbol of seq given
+                                  the ones before it, without learning
+    distribution(seq, end, symbols)
+                                  the probabilities of each of symbols
+                                  coming after seq[:end], without learning
+    stats()
+
+which phitoken.MarkovModel and phitoken.StreamingMarkovModel have.
 """
 
 
@@ -38,6 +48,17 @@ class AdaptiveOrder0(object):
     def next_distribution(self, symbols):
         denominator = self.total + self.alpha*self.vocab_size
         return [(self.counts[s] + self.alpha)/denominator for s in symbols]
+
+    def train(self, seq):
+        for symbol in seq:
+            self.counts[symbol] += 1
+        self.total += len(seq)
+
+    def calc_probs(self, seq):
+        return self.next_distribution(seq)
+
+    def distribution(self, seq, end, symbols):
+        return self.next_distribution(symbols)
 
     def stats(self):
         return {"nodes": None}

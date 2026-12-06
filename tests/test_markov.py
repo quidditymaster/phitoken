@@ -583,3 +583,19 @@ def test_readme_style_cell_slicing():
     cell_probs = probs[len(left):]
     assert len(cell_probs) == len(cell)
     assert all(0 < p <= 1 for p in cell_probs)
+
+
+@pytest.mark.parametrize("max_context", [None, 0, 1, 3])
+def test_iter_context_nodes_matches_matching_context_nodes(max_context):
+    import random
+    rng = random.Random(7)
+    root = phit.MarkovNode()
+    train = [rng.choice("abcd") for _ in range(400)]
+    model = phit.MarkovModel(root=root, subsequence_sampler=phit.SlidingWindowSampler(width=5))
+    model.update(train)
+    seq = [rng.choice("abcde") for _ in range(300)]
+    chains = list(phit.iter_context_nodes(root, seq, max_context))
+    assert len(chains) == len(seq)
+    for i, chain in enumerate(chains):
+        expected = phit.matching_context_nodes(root, seq, i, max_context)
+        assert [id(n) for n in chain] == [id(n) for n in expected]

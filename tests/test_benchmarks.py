@@ -76,7 +76,9 @@ def test_ref_to_something_not_built_yet():
 @pytest.mark.parametrize("label", sorted(CONFIGS))
 def test_every_config_resolves_and_builds(label):
     model = build(resolve(CONFIGS[label]))
-    assert hasattr(model, "process") and hasattr(model, "next_distribution")
+    runner.check_interface(model, runner.TRAIN_TEST)
+    if not label.startswith("batch-"):
+        runner.check_interface(model, runner.PROTOCOL)
 
 
 #################
@@ -108,6 +110,70 @@ def test_bits_per_byte_error():
     assert bits_per_byte_error({"bench": {"length": 10}}) is None
 
 
+@pytest.mark.parametrize("label", [
+    "order0-kt", "interp-o3", "longest-o4", "batch-sliding-o6-d0.3-c16", "batch-novel-o6-d0.3-c16",
+])
+def test_train_test_record(label):
+    train, test = sample_bytes(6000, seed=2), sample_bytes(3000, seed=3)
+    record = runner.run_train_test_model(
+        label, CONFIGS[label], train_offset=0, train_length=len(train), offset=len(train),
+        length=len(test), train_data=train, data=test, chunk_size=1024, check_every=97,
+        log=lambda *a: None,
+    )
+    assert record["bench"]["protocol"] == runner.TRAIN_TEST
+    assert record["bench"]["train"]["length"] == len(train)
+    assert record["bench"]["length"] == len(test)
+    assert record["checks"]["n"] == len(range(97//2, len(test), 97))
+    assert record["checks"]["max_norm_error"] < 1e-9
+    assert len(record["chunks"]["bits"]) == 3
+    assert sum(record["chunks"]["bits"]) == pytest.approx(record["summary"]["total_bits"])
+    assert 0 < record["summary"]["bits_per_byte"] < 8.5
+    json.dumps(record)
+
+
+def test_train_test_streaming_and_sliding_window_models_agree():
+    """The streaming counter builds the same tree as counting every window
+    of the training data at once, so both score the same."""
+    train, test = sample_bytes(8000, seed=4), sample_bytes(2000, seed=5)
+    bits = []
+    for label in ["interp-o6-d0.3-c16", "batch-sliding-o6-d0.3-c16"]:
+        model = build(resolve(CONFIGS[label]))
+        per_byte, _, _, _ = runner.score_train_test(model, train, test, chunk_size=512, check_every=101)
+        bits.append(per_byte)
+    assert list(bits[0]) == pytest.approx(list(bits[1]), rel=1e-12)
+
+
+def test_train_test_learning_from_the_test_slice_is_caught():
+    class Cheat(object):
+        def __init__(self):
+            self.model = build(resolve(CONFIGS["order0-kt"]))
+
+        def train(self, seq):
+            self.model.train(seq)
+
+        def calc_probs(self, seq):
+            probs = self.model.calc_probs(seq)
+            self.model.train(seq)
+            return probs
+
+        def distribution(self, seq, end, symbols):
+            return self.model.distribution(seq, end, symbols)
+
+        def stats(self):
+            return {}
+
+    with pytest.raises(runner.BenchmarkError):
+        runner.score_train_test(Cheat(), sample_bytes(1000), sample_bytes(1000, seed=1), check_every=0)
+
+
+def test_train_test_slices_must_not_overlap():
+    with pytest.raises(runner.BenchmarkError):
+        runner.run_train_test_model(
+            "order0-kt", CONFIGS["order0-kt"], train_offset=0, train_length=1000, offset=500, length=1000,
+            train_data=b"a"*1000, data=b"b"*1000, log=lambda *a: None,
+        )
+
+
 def test_speed_adjusted_bits_per_byte():
     from benchmarks.compare import last_doubling_drop, speed_adjusted_bpb
 
@@ -132,6 +198,11 @@ def test_speed_adjusted_bits_per_byte():
     no_half["checkpoints"] = {"bytes": [8], "bits": [16.0]}
     assert speed_adjusted_bpb(no_half, 0.1, 160.0) == pytest.approx(1.8)
     assert speed_adjusted_bpb({"summary": {"bits_per_byte": 2.0, "seconds": None}}) is None
+    #train-test checkpoints are along the test slice, the full penalty is used
+    train_test = record(8.2)
+    train_test["bench"]["protocol"] = runner.TRAIN_TEST
+    assert last_doubling_drop(train_test) is None
+    assert speed_adjusted_bpb(train_test, 0.1, 160.0) == pytest.approx(1.8)
 
 
 def test_chunking_and_checks_do_not_change_the_bits():

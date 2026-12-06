@@ -18,4 +18,6 @@ from .markov import (
     EntropyPruner,
     leaf_removal_costs,
     ney_discount,
+    matching_context_nodes,
+    iter_context_nodes,
 )

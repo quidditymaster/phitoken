@@ -57,6 +57,42 @@ def longest_match(order, smoothing=1.0, **counter_args):
     }
 
 
+def batch_interpolated(order, sampler="sliding", discount=0.75, concentration=1.0, **model_args):
+    """A MarkovModel (train once, then predict without learning, the
+    train-test protocol only) with order symbols of context and the
+    interpolated estimator. sampler "sliding" counts every n-gram up to
+    order + 1 symbols, the same tree as the streaming models, "novel" only
+    extends a counted subsequence until it reaches a new node (each adds at
+    most one node), with an LZ78 style parse that doesn't overlap."""
+    if sampler == "sliding":
+        sampler_spec = {"class": "phitoken.markov.SlidingWindowSampler", "args": {"width": order + 1}}
+    elif sampler == "novel":
+        sampler_spec = {
+            "class": "phitoken.markov.NovelSubsequenceSampler",
+            "args": {"root": {"ref": "root"}, "max_width": order + 1},
+        }
+    else:
+        raise ValueError("unknown sampler {!r}".format(sampler))
+    return {
+        "class": "phitoken.markov.MarkovModel",
+        "args": dict(
+            root={"class": "phitoken.markov.MarkovNode"},
+            subsequence_sampler=sampler_spec,
+            probability_estimator={
+                "class": "phitoken.markov.InterpolatedEstimator",
+                "args": {
+                    "root": {"ref": "root"},
+                    "discount": discount,
+                    "concentration": concentration,
+                    "vocab_size": 256,
+                    "max_context": order,
+                },
+            },
+            **model_args,
+        ),
+    }
+
+
 CAP_1M = dict(prune_threshold=2**16, growth_factor=2.0, max_nodes=2**20)
 #prune a quarter of the tree every time it fills up, instead of freezing
 REFILL = dict(when_full="prune", full_prune_fraction=0.25)
@@ -86,4 +122,7 @@ CONFIGS = {
     "interp-o8-cap1M-entropy": interpolated(8, pruner=ENTROPY_PRUNER, **CAP_1M),
     "interp-o8-cap1M-entropy-refill": interpolated(8, pruner=ENTROPY_PRUNER, **CAP_1M, **REFILL),
     "longest-o4": longest_match(4),
+    #train-test protocol only (python -m benchmarks run ... --train-length ...)
+    "batch-sliding-o6-d0.3-c16": batch_interpolated(6, "sliding", discount=0.3, concentration=16.0),
+    "batch-novel-o6-d0.3-c16": batch_interpolated(6, "novel", discount=0.3, concentration=16.0),
 }

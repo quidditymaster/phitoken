@@ -6,8 +6,21 @@ import sys
 from . import baselines, data
 from .compare import DEFAULT_SPEED_PENALTY, DEFAULT_TIME_BUDGET, comparison_table
 from .configs import CONFIGS
-from .runner import BenchmarkError, append_record, parse_size, run_and_record
+from .runner import PROTOCOL, TRAIN_TEST, BenchmarkError, append_record, parse_size, run_and_record
 from .spec import canonical_json, resolve, spec_hash
+
+
+def resolve_slices(args):
+    """Fill in the offset and length of the evaluated slice: online they
+    default to [0, 8MiB), train-test the test slice defaults to the 1MiB
+    right after the training slice."""
+    train_length = getattr(args, "train_length", None)
+    if train_length is None:
+        args.offset = 0 if args.offset is None else args.offset
+        args.length = 8*2**20 if args.length is None else args.length
+    else:
+        args.offset = args.train_offset + train_length if args.offset is None else args.offset
+        args.length = 2**20 if args.length is None else args.length
 
 
 def cmd_fetch(args):
@@ -35,12 +48,17 @@ def cmd_run(args):
         dataset=args.dataset, offset=args.offset, length=args.length, chunk_size=args.chunk,
         check_every=args.check_every, save_per_byte=args.cache_log_probs,
     )
+    protocol = PROTOCOL
+    if args.train_length is not None:
+        protocol = TRAIN_TEST
+        data.load(args.dataset, args.train_offset, args.train_length)
+        run_kwargs.update(train_offset=args.train_offset, train_length=args.train_length)
     failures = 0
     #a fresh process per config, so the recorded memory use is that config's alone
     context = multiprocessing.get_context("spawn")
     with context.Pool(processes=args.jobs, maxtasksperchild=1) as pool:
         pending = {
-            label: pool.apply_async(run_and_record, (label, CONFIGS[label], run_kwargs, args.local))
+            label: pool.apply_async(run_and_record, (label, CONFIGS[label], run_kwargs, args.local, protocol))
             for label in labels
         }
         for label, result in pending.items():
@@ -68,6 +86,7 @@ def cmd_compare(args):
     print(comparison_table(
         args.dataset, args.offset, args.length, args.keys, not args.committed_only,
         speed_penalty=args.speed_penalty, time_budget=args.time_budget, sort_by=args.sort,
+        train_offset=args.train_offset, train_length=args.train_length,
     ))
 
 
@@ -77,8 +96,16 @@ def main(argv=None):
 
     def add_data_args(p):
         p.add_argument("--dataset", default="enwik9", choices=sorted(data.DATASETS))
-        p.add_argument("--offset", type=parse_size, default=0)
-        p.add_argument("--length", type=parse_size, default=8*2**20, help="default 8MiB")
+        p.add_argument("--offset", type=parse_size, default=None,
+                       help="start of the evaluated (test) slice, default 0, or right after the training slice")
+        p.add_argument("--length", type=parse_size, default=None,
+                       help="length of the evaluated (test) slice, default 8MiB, or 1MiB with --train-length")
+
+    def add_train_args(p):
+        p.add_argument("--train-length", type=parse_size, default=None,
+                       help="train once on this many bytes, then score the test slice without learning"
+                            " (the train-test protocol), instead of online")
+        p.add_argument("--train-offset", type=parse_size, default=0, help="start of the training slice")
 
     p = sub.add_parser("fetch", help="download the data and check (or pin) its hashes")
     add_data_args(p)
@@ -91,6 +118,7 @@ def main(argv=None):
     p = sub.add_parser("run", help="run configs and record the results")
     p.add_argument("labels", nargs="+", help="config labels, or 'all'")
     add_data_args(p)
+    add_train_args(p)
     p.add_argument("--chunk", type=parse_size, default=2**16, help="bytes per recorded chunk")
     p.add_argument("--check-every", type=parse_size, default=4096)
     p.add_argument("-j", "--jobs", type=int, default=1, help="configs to run in parallel")
@@ -110,6 +138,7 @@ def main(argv=None):
     p = sub.add_parser("compare", help="table of recorded runs")
     p.add_argument("keys", nargs="*", help="labels or run_id prefixes, default the latest run of every label")
     add_data_args(p)
+    add_train_args(p)
     p.add_argument("--committed-only", action="store_true")
     p.add_argument(
         "--speed-penalty", type=float, default=DEFAULT_SPEED_PENALTY,
@@ -124,6 +153,8 @@ def main(argv=None):
     p.set_defaults(func=cmd_compare)
 
     args = parser.parse_args(argv)
+    if hasattr(args, "offset"):
+        resolve_slices(args)
     args.func(args)
 
 

@@ -1,16 +1,24 @@
-"""Online (predict, then learn) scoring of models and the run records.
+"""Scoring of models and the run records, with one of two protocols.
 
-Every byte is predicted from everything before it and then learned, and
-costs -log2 of the probability the model gave it. The total is the size an
-arithmetic coder driven by the model would compress the data to.
+online-per-byte  every byte is predicted from everything before it and then
+                 learned, and costs -log2 of the probability the model gave
+                 it. The total is the size an arithmetic coder driven by the
+                 model would compress the data to.
+train-test       the model is trained once on a training slice, then every
+                 byte of a separate test slice is predicted from the bytes
+                 of the test slice before it, without learning anything.
+                 Scores how well a fixed model generalizes, and only the
+                 test slice needs predicting.
 
 Two checks guard every run, and a run which fails either is not recorded:
 
   normalization  every check_every bytes the model's distribution over all
                  256 byte values must sum to 1.
-  consistency    the probability process gives the next byte must equal the
-                 one in that distribution, i.e. process predicts before it
-                 learns.
+  consistency    the probability given to each checked byte must equal the
+                 one in that distribution: online, process predicts before
+                 it learns, train-test, predicting the start of the test
+                 slice again at the end gives the same probabilities, i.e.
+                 nothing was learned from it.
 """
 import datetime
 import json
@@ -30,6 +38,8 @@ from .spec import build, resolve, spec_hash
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RESULTS_DIR = pathlib.Path(__file__).resolve().parent / "results"
 PROTOCOL = "online-per-byte"
+TRAIN_TEST = "train-test"
+PROTOCOLS = (PROTOCOL, TRAIN_TEST)
 NORMALIZATION_TOLERANCE = 1e-9
 
 
@@ -137,6 +147,76 @@ def score_model(model, data, chunk_size=2**16, check_every=4096, progress=None):
     return per_byte, chunk_stats, check_stats
 
 
+REQUIRED_METHODS = {
+    PROTOCOL: ("process", "next_distribution", "stats"),
+    TRAIN_TEST: ("train", "calc_probs", "distribution", "stats"),
+}
+
+
+def check_interface(model, protocol):
+    missing = [name for name in REQUIRED_METHODS[protocol] if not hasattr(model, name)]
+    if missing:
+        raise BenchmarkError("{} has no {} method(s), needed for the {} protocol".format(
+            type(model).__name__, ", ".join(missing), protocol))
+
+
+def score_train_test(model, train, test, chunk_size=2**16, check_every=4096, log=None):
+    """Train model on train, then score every byte of test without learning.
+    Returns (per_byte_bits, chunk_stats, check_stats, timings)."""
+    start_time = time.perf_counter()
+    model.train(train)
+    train_seconds = time.perf_counter() - start_time
+    if log is not None:
+        log(train_seconds)
+
+    test_time = time.perf_counter()
+    probs = np.asarray(model.calc_probs(test), dtype=np.float64)
+    test_seconds = time.perf_counter() - test_time
+    n = len(test)
+    if len(probs) != n:
+        raise BenchmarkError("calc_probs returned {} probabilities for {} bytes".format(len(probs), n))
+    ok = (probs > 0) & (probs <= 1 + NORMALIZATION_TOLERANCE)
+    if not np.all(ok):
+        bad = int(np.flatnonzero(~ok)[0])
+        raise BenchmarkError("probability {!r} at byte {}".format(probs[bad], bad))
+    per_byte = -np.log2(probs)
+
+    check_positions = list(range(check_every//2, n, check_every)) if check_every else []
+    max_norm_error = 0.0
+    max_consistency_error = 0.0
+    for position in check_positions:
+        distribution = model.distribution(test, position, range(256))
+        max_norm_error = max(max_norm_error, abs(math.fsum(distribution) - 1.0))
+        expected = distribution[test[position]]
+        max_consistency_error = max(max_consistency_error, abs(probs[position] - expected)/expected)
+    #nothing was learned from the test slice
+    again = np.asarray(model.calc_probs(test[:min(n, chunk_size)]), dtype=np.float64)
+    max_consistency_error = max(
+        max_consistency_error, float(np.max(np.abs(again - probs[:len(again)])/probs[:len(again)], initial=0.0))
+    )
+    if max_norm_error > NORMALIZATION_TOLERANCE:
+        raise BenchmarkError("distribution sums are off by up to {:.3g}".format(max_norm_error))
+    if max_consistency_error > 1e-9:
+        raise BenchmarkError(
+            "calc_probs disagrees with distribution, or with itself after scoring the test slice,"
+            " by up to {:.3g} (relative)".format(max_consistency_error)
+        )
+
+    nodes = model.stats().get("nodes")
+    chunk_stats = {"bits": [], "nodes": []}
+    for chunk_start in range(0, n, chunk_size):
+        chunk_stats["bits"].append(round(math.fsum(per_byte[chunk_start:chunk_start + chunk_size]), 3))
+        chunk_stats["nodes"].append(nodes)
+    check_stats = {
+        "every": check_every,
+        "n": len(check_positions),
+        "max_norm_error": max_norm_error,
+        "max_consistency_error": max_consistency_error,
+    }
+    timings = {"train_seconds": train_seconds, "test_seconds": test_seconds}
+    return per_byte, chunk_stats, check_stats, timings
+
+
 #################
 # records
 
@@ -184,14 +264,23 @@ def max_rss_mb():
     return round(rss/2**20 if sys.platform == "darwin" else rss/2**10, 1)
 
 
-def bench_info(dataset, offset, length, chunk_size=None, check_every=None):
+def bench_info(dataset, offset, length, chunk_size=None, check_every=None, protocol=PROTOCOL,
+               train_offset=None, train_length=None):
+    """For train-test, offset and length are those of the test slice."""
+    checksums = bench_data._read_checksums()
     info = {
         "dataset": dataset,
         "offset": offset,
         "length": length,
-        "sha256": bench_data._read_checksums().get(bench_data.slice_key(dataset, offset, length)),
-        "protocol": PROTOCOL,
+        "sha256": checksums.get(bench_data.slice_key(dataset, offset, length)),
+        "protocol": protocol,
     }
+    if protocol == TRAIN_TEST:
+        info["train"] = {
+            "offset": train_offset,
+            "length": train_length,
+            "sha256": checksums.get(bench_data.slice_key(dataset, train_offset, train_length)),
+        }
     if chunk_size is not None:
         info["chunk_size"] = chunk_size
     if check_every is not None:
@@ -223,6 +312,7 @@ def run_model(label, spec, dataset="enwik9", offset=0, length=8*2**20, chunk_siz
         data = bench_data.load(dataset, offset, length)
     length = len(data)
     model = build(resolved)
+    check_interface(model, PROTOCOL)
 
     report_every = max(chunk_size, 2**20)
     def progress(done, bits, stats):
@@ -262,6 +352,76 @@ def run_model(label, spec, dataset="enwik9", offset=0, length=8*2**20, chunk_siz
     return record
 
 
+def run_train_test_model(label, spec, dataset="enwik9", train_offset=0, train_length=8*2**20,
+                         offset=None, length=2**20, chunk_size=2**16, check_every=4096,
+                         train_data=None, data=None, save_per_byte=False, log=print):
+    """Train the model described by spec on [train_offset, +train_length),
+    score it on the test slice [offset, +length) (by default right after the
+    training slice) and return the run record. The data can be given
+    directly (for tests), otherwise it is loaded."""
+    if offset is None:
+        offset = train_offset + train_length
+    if offset < train_offset + train_length and train_offset < offset + length:
+        raise BenchmarkError("the test slice overlaps the training slice")
+    resolved = resolve(spec)
+    hash_ = spec_hash(resolved)
+    run_id = new_run_id(hash_)
+    if train_data is None:
+        train_data = bench_data.load(dataset, train_offset, train_length)
+    if data is None:
+        data = bench_data.load(dataset, offset, length)
+    train_length = len(train_data)
+    length = len(data)
+    model = build(resolved)
+    check_interface(model, TRAIN_TEST)
+
+    def trained(seconds):
+        log("{:<32} trained on {} bytes in {:.1f}s, nodes {}".format(
+            label, train_length, seconds, model.stats().get("nodes")))
+
+    per_byte, chunk_stats, check_stats, timings = score_train_test(
+        model, train_data, data, chunk_size, check_every, trained
+    )
+    total_bits = math.fsum(per_byte)
+    seconds = timings["train_seconds"] + timings["test_seconds"]
+    log("{:<32} tested on {} bytes in {:.1f}s  {:.4f} bits/byte".format(
+        label, length, timings["test_seconds"], total_bits/length))
+    nodes = [n for n in chunk_stats["nodes"] if n is not None]
+    record = {
+        "run_id": run_id,
+        "time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "kind": "model",
+        "code": code_info(),
+        "bench": bench_info(dataset, offset, length, chunk_size, check_every, TRAIN_TEST,
+                            train_offset, train_length),
+        "model": {"label": label, "spec": resolved, "spec_hash": hash_},
+        "summary": {
+            "bits_per_byte": total_bits/length,
+            "total_bits": round(total_bits, 3),
+            "compressed_bytes": math.ceil(total_bits/8),
+            "peak_nodes": max(nodes) if nodes else None,
+            "max_rss_mb": max_rss_mb(),
+            "seconds": round(seconds, 2),
+            "train_seconds": round(timings["train_seconds"], 2),
+            "test_seconds": round(timings["test_seconds"], 2),
+            "bytes_per_second": round(length/timings["test_seconds"]) if timings["test_seconds"] else None,
+            "train_bytes_per_second": (
+                round(train_length/timings["train_seconds"]) if timings["train_seconds"] else None
+            ),
+        },
+        "checks": check_stats,
+        "checkpoints": checkpoint_bits(per_byte, length),
+        "chunks": chunk_stats,
+        "env": env_info(),
+    }
+    if save_per_byte:
+        path = per_byte_path(run_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(path, per_byte.astype(np.float32))
+        record["per_byte_cache"] = True
+    return record
+
+
 def per_byte_path(run_id):
     return bench_data.cache_dir() / "runs" / "{}.npy".format(run_id)
 
@@ -272,10 +432,13 @@ def results_path(dataset, local):
     return RESULTS_DIR / "{}.jsonl".format(dataset)
 
 
-def run_and_record(label, spec, run_kwargs, force_local=False):
+def run_and_record(label, spec, run_kwargs, force_local=False, protocol=PROTOCOL):
     """Run a model and append its record. Meant to run in its own process,
     so that the memory use recorded is that of this model alone."""
-    record = run_model(label, spec, **run_kwargs)
+    if protocol == TRAIN_TEST:
+        record = run_train_test_model(label, spec, **run_kwargs)
+    else:
+        record = run_model(label, spec, **run_kwargs)
     path = append_record(record, force_local=force_local)
     return label, record["run_id"], record["summary"]["bits_per_byte"], str(path)
 

@@ -1,7 +1,7 @@
 """Tables of recorded runs."""
 import math
 
-from .runner import depends_on_code, format_size, read_records
+from .runner import PROTOCOL, TRAIN_TEST, depends_on_code, format_size, read_records
 
 
 def bits_per_byte_error(record):
@@ -51,7 +51,8 @@ def last_doubling_drop(record):
     the data, the run's own version of the speed penalty. None if there is
     no checkpoint at half the length."""
     length = record["bench"]["length"]
-    if length % 2:
+    if record["bench"].get("protocol", PROTOCOL) != PROTOCOL or length % 2:
+        #train-test checkpoints are along the test slice, not the training data
         return None
     half = _cumulative_bpb(record, length//2)
     full = _cumulative_bpb(record, length)
@@ -109,14 +110,30 @@ def select(records, keys):
 
 def comparison_table(dataset="enwik9", offset=0, length=8*2**20, keys=(), include_local=True,
                      speed_penalty=DEFAULT_SPEED_PENALTY, time_budget=DEFAULT_TIME_BUDGET,
-                     sort_by="bits"):
-    """sort_by is "bits" (bits/byte) or "speed-adjusted"."""
-    records = [
-        r for r in read_records(dataset, include_local)
-        if r["bench"]["offset"] == offset and r["bench"]["length"] == length
-    ]
+                     sort_by="bits", train_offset=None, train_length=None):
+    """sort_by is "bits" (bits/byte) or "speed-adjusted". With train_length,
+    the train-test runs trained on [train_offset, +train_length) and tested
+    on [offset, +length), otherwise the online runs on [offset, +length)."""
+    protocol = TRAIN_TEST if train_length is not None else PROTOCOL
+
+    def matches(record):
+        bench = record["bench"]
+        if bench["offset"] != offset or bench["length"] != length:
+            return False
+        if bench.get("protocol", PROTOCOL) != protocol:
+            return False
+        if protocol == TRAIN_TEST:
+            return bench["train"]["offset"] == train_offset and bench["train"]["length"] == train_length
+        return True
+
+    records = [r for r in read_records(dataset, include_local) if matches(r)]
+    if protocol == TRAIN_TEST:
+        where = "{} trained on [{}:{}], tested on [{}:{}]".format(
+            dataset, train_offset, train_offset + train_length, offset, offset + length)
+    else:
+        where = "{} [{}:{}]".format(dataset, offset, offset + length)
     if not records:
-        return "no runs recorded for {} [{}:{}]".format(dataset, offset, offset + length)
+        return "no {} runs recorded for {}".format(protocol, where)
     chosen, by_label = select(records, keys)
     def adjusted(record):
         return speed_adjusted_bpb(record, speed_penalty, time_budget)
@@ -164,10 +181,13 @@ def comparison_table(dataset="enwik9", offset=0, length=8*2**20, keys=(), includ
         ]
         lines.append("  ".join(cells).rstrip())
     title = (
-        "{} [{}:{}], cumulative bits/byte at each checkpoint (* = uncommitted code)\n"
+        "{}, cumulative bits/byte at each checkpoint (* = uncommitted code)\n"
         "±1σ: of the full-length value, from the spread between chunks\n"
         "drop/2x: how much the cumulative bits/byte fell over the last doubling of the data\n"
         "{}: rough bits/byte after {:g} seconds of running, bits/byte + slope*log2(seconds/{:g}),"
         " slope = drop/2x clipped to [0, {:g}] (--speed-penalty, --time-budget)"
-    ).format(dataset, offset, offset + length, budget_label, time_budget, time_budget, speed_penalty)
+    ).format(where, budget_label, time_budget, time_budget, speed_penalty)
+    if protocol == TRAIN_TEST:
+        title += ("\nseconds: training plus testing, checkpoints are along the test slice, and @{:g}s"
+                  " uses the full speed penalty".format(time_budget))
     return "\n".join([title, ""] + lines)

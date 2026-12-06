@@ -8,6 +8,8 @@ python -m benchmarks list [-v]             # configs and their spec hashes (-v p
 python -m benchmarks run interp-o4 [...]   # run configs (or "all"), -j N to run in parallel
 python -m benchmarks baselines             # gzip, bzip2, xz and zstd on the same data
 python -m benchmarks compare [labels]      # table of the latest run of each label
+python -m benchmarks run X --train-length 8MiB      # train-test protocol, see below
+python -m benchmarks compare --train-length 8MiB    # table of train-test runs
 ```
 
 Defaults: bytes `[0, 8MiB)` of enwik9, results recorded every 64KiB. Change
@@ -53,6 +55,25 @@ A run is rejected and not recorded if
   (checked every 4096 bytes, `--check-every`), or
 - the probability `process` gives a byte differs from the one in that
   distribution, i.e. the model learned the byte before predicting it.
+
+## Train-test protocol
+
+With `--train-length`, a model is trained once on
+`[--train-offset, +train-length)` and then predicts every byte of a separate
+test slice (by default the 1MiB right after the training data, set with
+`--offset` and `--length`) from the bytes of the test slice before it,
+without learning anything. It measures how well a fixed model generalizes,
+and only the test slice is predicted, which makes it much faster for models
+whose predictions are expensive. Its bits/byte are not comparable with
+online ones, so `compare` shows the two protocols separately.
+
+A model needs `train(seq)`, `calc_probs(seq)`, `distribution(seq, end,
+symbols)` and `stats()` (see `models.py`). Besides the normalization check,
+the probabilities of `calc_probs` must match `distribution`, and predicting
+the start of the test slice again at the end must give the same
+probabilities, i.e. nothing was learned from it. The training and test
+slices must not overlap. The `batch-*` configs (a `MarkovModel` with a
+subsequence sampler) only run with this protocol.
 
 ## Records
 
