@@ -168,7 +168,14 @@ def score_train_test(model, train, test, chunk_size=2**16, check_every=4096, log
     train_seconds = time.perf_counter() - start_time
     if log is not None:
         log(train_seconds)
+    per_byte, chunk_stats, check_stats, test_seconds = score_test(model, test, chunk_size, check_every)
+    timings = {"train_seconds": train_seconds, "test_seconds": test_seconds}
+    return per_byte, chunk_stats, check_stats, timings
 
+
+def score_test(model, test, chunk_size=2**16, check_every=4096):
+    """Score every byte of test with a trained model, without learning.
+    Returns (per_byte_bits, chunk_stats, check_stats, test_seconds)."""
     test_time = time.perf_counter()
     probs = np.asarray(model.calc_probs(test), dtype=np.float64)
     test_seconds = time.perf_counter() - test_time
@@ -213,8 +220,7 @@ def score_train_test(model, train, test, chunk_size=2**16, check_every=4096, log
         "max_norm_error": max_norm_error,
         "max_consistency_error": max_consistency_error,
     }
-    timings = {"train_seconds": train_seconds, "test_seconds": test_seconds}
-    return per_byte, chunk_stats, check_stats, timings
+    return per_byte, chunk_stats, check_stats, test_seconds
 
 
 #################
@@ -376,8 +382,6 @@ def run_train_test_model(label, spec, dataset="enwik9", train_offset=0, train_le
     if offset < train_offset + train_length and train_offset < offset + length:
         raise BenchmarkError("the test slice overlaps the training slice")
     resolved = resolve(spec)
-    hash_ = spec_hash(resolved)
-    run_id = new_run_id(hash_)
     if train_data is None:
         train_data = bench_data.load(dataset, train_offset, train_length)
     if data is None:
@@ -394,13 +398,30 @@ def run_train_test_model(label, spec, dataset="enwik9", train_offset=0, train_le
     per_byte, chunk_stats, check_stats, timings = score_train_test(
         model, train_data, data, chunk_size, check_every, trained
     )
+    log("{:<32} tested on {} bytes in {:.1f}s  {:.4f} bits/byte".format(
+        label, length, timings["test_seconds"], math.fsum(per_byte)/length))
+    record = train_test_record(
+        label, resolved, per_byte, chunk_stats, check_stats, timings, dataset, offset, chunk_size,
+        check_every, train_offset, train_length,
+    )
+    if save_per_byte:
+        path = per_byte_path(record["run_id"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(path, per_byte.astype(np.float32))
+        record["per_byte_cache"] = True
+    return record
+
+
+def train_test_record(label, resolved, per_byte, chunk_stats, check_stats, timings, dataset, offset,
+                      chunk_size, check_every, train_offset, train_length):
+    """The record of a train-test run of the model with the resolved spec."""
+    hash_ = spec_hash(resolved)
+    length = len(per_byte)
     total_bits = math.fsum(per_byte)
     seconds = timings["train_seconds"] + timings["test_seconds"]
-    log("{:<32} tested on {} bytes in {:.1f}s  {:.4f} bits/byte".format(
-        label, length, timings["test_seconds"], total_bits/length))
     nodes = [n for n in chunk_stats["nodes"] if n is not None]
-    record = {
-        "run_id": run_id,
+    return {
+        "run_id": new_run_id(hash_),
         "time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "kind": "model",
         "code": code_info(),
@@ -426,22 +447,18 @@ def run_train_test_model(label, spec, dataset="enwik9", train_offset=0, train_le
         "chunks": chunk_stats,
         "env": env_info(),
     }
-    if save_per_byte:
-        path = per_byte_path(run_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        np.save(path, per_byte.astype(np.float32))
-        record["per_byte_cache"] = True
-    return record
 
 
 def per_byte_path(run_id):
     return bench_data.cache_dir() / "runs" / "{}.npy".format(run_id)
 
 
-def results_path(dataset, local):
+def results_path(dataset, local, tuning=False):
+    """The results file, or with tuning the file of estimator tuning runs."""
+    name = "{}-tuning.jsonl".format(dataset) if tuning else "{}.jsonl".format(dataset)
     if local:
-        return RESULTS_DIR / "local" / "{}.jsonl".format(dataset)
-    return RESULTS_DIR / "{}.jsonl".format(dataset)
+        return RESULTS_DIR / "local" / name
+    return RESULTS_DIR / name
 
 
 def run_and_record(label, spec, run_kwargs, force_local=False, protocol=PROTOCOL):
@@ -460,12 +477,12 @@ def depends_on_code(record):
     return record["kind"] == "model"
 
 
-def append_record(record, force_local=False):
+def append_record(record, force_local=False, tuning=False):
     """Append a record to the committed results file, or to the local
     (git ignored) one if the code it depends on has uncommitted changes.
-    Returns the path."""
+    With tuning, to the file of estimator tuning runs. Returns the path."""
     local = force_local or (record["code"]["dirty"] and depends_on_code(record))
-    path = results_path(record["bench"]["dataset"], local)
+    path = results_path(record["bench"]["dataset"], local, tuning)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as f:
         f.write(json.dumps(record, separators=(",", ":")) + "\n")

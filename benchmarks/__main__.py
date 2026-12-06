@@ -1,5 +1,6 @@
-"""python -m benchmarks {fetch,list,run,baselines,compare} ..."""
+"""python -m benchmarks {fetch,list,run,tune,baselines,compare} ..."""
 import argparse
+import json
 import multiprocessing
 import sys
 
@@ -72,6 +73,40 @@ def cmd_run(args):
         sys.exit(1)
 
 
+def cmd_tune(args):
+    from .compare import bits_per_byte_error
+    from .tune import parse_grid, tune
+
+    if args.label not in CONFIGS:
+        sys.exit("unknown config {}, see: python -m benchmarks list".format(args.label))
+    try:
+        grid = parse_grid(args.grid)
+    except ValueError as error:
+        sys.exit(str(error))
+    data.load(args.dataset, args.train_offset, args.train_length)
+    data.load(args.dataset, args.offset, args.length)
+    try:
+        results = tune(
+            args.label, CONFIGS[args.label], grid, dataset=args.dataset, train_offset=args.train_offset,
+            train_length=args.train_length, offset=args.offset, length=args.length, chunk_size=args.chunk,
+            check_every=args.check_every, jobs=args.jobs, force_local=args.local,
+        )
+    except BenchmarkError as error:
+        sys.exit("FAILED {}: {}".format(args.label, error))
+    names = list(grid)
+    header = names + ["bits/byte", "±1σ", "test s"]
+    rows = [
+        [json.dumps(params[n]) for n in names]
+        + ["{:.4f}".format(bpb), "{:.4f}".format(bits_per_byte_error(record) or 0.0),
+           "{:.1f}".format(record["summary"]["test_seconds"])]
+        for params, bpb, record in results
+    ]
+    widths = [max(len(row[i]) for row in [header] + rows) for i in range(len(header))]
+    for row in [header] + rows:
+        print("  ".join(cell.rjust(widths[i]) for i, cell in enumerate(row)))
+    print("recorded {} runs in the tuning results ({}-tuning.jsonl)".format(len(results), args.dataset))
+
+
 def cmd_baselines(args):
     compressors = baselines.available()
     if args.labels:
@@ -128,6 +163,24 @@ def main(argv=None):
         help="save each byte's cost (-log2 p, float32) to ~/.cache/phitoken/runs/<run_id>.npy",
     )
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser(
+        "tune", help="train a config once (train-test) and score a grid of estimator parameters on it",
+    )
+    p.add_argument("label", help="config label")
+    p.add_argument(
+        "--grid", action="append", required=True, metavar="NAME=[VALUES]",
+        help="estimator argument and a JSON list of values, e.g. 'discount=[0.3,0.45]'; repeat for"
+             " more arguments, the grid is every combination",
+    )
+    add_data_args(p)
+    p.add_argument("--train-length", type=parse_size, required=True)
+    p.add_argument("--train-offset", type=parse_size, default=0, help="start of the training slice")
+    p.add_argument("--chunk", type=parse_size, default=2**16, help="bytes per recorded chunk")
+    p.add_argument("--check-every", type=parse_size, default=4096)
+    p.add_argument("-j", "--jobs", type=int, default=1, help="grid points to score in parallel")
+    p.add_argument("--local", action="store_true", help="record in the git ignored results file")
+    p.set_defaults(func=cmd_tune)
 
     p = sub.add_parser("baselines", help="run the standard compressors")
     p.add_argument("labels", nargs="*", help="compressor labels, default all available")

@@ -10,6 +10,7 @@ python -m benchmarks baselines             # gzip, bzip2, xz and zstd on the sam
 python -m benchmarks compare [labels]      # table of the latest run of each label
 python -m benchmarks run X --train-length 8MiB      # train-test protocol, see below
 python -m benchmarks compare --train-length 8MiB    # table of train-test runs
+python -m benchmarks tune X --train-length 8MiB --grid 'discount=[0.3,0.45]' --grid 'concentration=[8,16]'
 ```
 
 Defaults: bytes `[0, 8MiB)` of enwik9, results recorded every 64KiB. Change
@@ -74,6 +75,20 @@ the start of the test slice again at the end must give the same
 probabilities, i.e. nothing was learned from it. The training and test
 slices must not overlap. The `batch-*` configs (a `MarkovModel` with a
 subsequence sampler) only run with this protocol.
+
+## Tuning estimator parameters
+
+Training doesn't depend on the estimator's parameters, so `tune` trains a
+config once (train-test) and then scores every point of a grid of estimator
+arguments on the same tree, each with a new estimator built from the
+config's estimator spec with the point's arguments. Values are JSON lists,
+so per-depth values work too (`'discount=[[0.6,0.4,0.3],0.3]'`), and `-j N`
+scores points in parallel (forked workers share the trained tree). Configs
+in which something used in training refers to the estimator, such as the
+entropy pruner, are refused. Each point is recorded with the spec it
+corresponds to, the same bits a train-test run of that spec from scratch
+gives, in `results/<dataset>-tuning.jsonl` (with a `tuning` field and the
+shared training time), which `compare` doesn't read.
 
 ## Records
 

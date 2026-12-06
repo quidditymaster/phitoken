@@ -174,6 +174,59 @@ def test_train_test_slices_must_not_overlap():
         )
 
 
+@pytest.mark.parametrize("label", ["interp-o3", "batch-sliding-o6-d0.3-c16", "interp-o4-cap1M"])
+def test_tune_matches_training_each_point_from_scratch(label, monkeypatch):
+    """Scoring a grid on one trained tree gives the same bits as training a
+    model with each point's spec from scratch."""
+    from benchmarks import tune
+    train, test = sample_bytes(6000, seed=6), sample_bytes(2000, seed=7)
+    grid = {"discount": [0.3, [0.6, 0.4]], "concentration": [1.0, 8.0]}
+    spec = CONFIGS[label]
+    if label == "interp-o4-cap1M":
+        #small enough to prune on this little data
+        spec = interpolated(4, max_nodes=2000, prune_threshold=500, when_full="prune")
+    for jobs in (1, 2):
+        results = tune.tune(
+            label, spec, grid, train_offset=0, train_length=len(train), offset=len(train),
+            length=len(test), train_data=train, data=test, chunk_size=512, check_every=97,
+            jobs=jobs, record=False, log=lambda *a: None,
+        )
+        assert len(results) == 4
+        for params, bpb, record in results:
+            assert record["tuning"]["params"] == params
+            scratch = runner.run_train_test_model(
+                label, record["model"]["spec"], train_offset=0, train_length=len(train),
+                offset=len(train), length=len(test), train_data=train, data=test, chunk_size=512,
+                check_every=97, log=lambda *a: None,
+            )
+            assert scratch["model"]["spec_hash"] == record["model"]["spec_hash"]
+            assert scratch["summary"]["total_bits"] == pytest.approx(record["summary"]["total_bits"], rel=1e-12)
+
+
+def test_tune_refuses_estimator_dependent_training():
+    from benchmarks import tune
+    with pytest.raises(runner.BenchmarkError):
+        tune.tune(
+            "x", CONFIGS["interp-o6-cap1M-entropy-refill"], {"discount": [0.5]}, train_offset=0,
+            train_length=100, offset=100, length=100, train_data=b"a"*100, data=b"b"*100,
+            record=False, log=lambda *a: None,
+        )
+    with pytest.raises(runner.BenchmarkError):
+        tune.tune(
+            "x", CONFIGS["interp-o3"], {"no_such_argument": [1]}, train_offset=0, train_length=100,
+            offset=100, length=100, train_data=b"a"*100, data=b"b"*100, record=False, log=lambda *a: None,
+        )
+
+
+def test_parse_grid():
+    from benchmarks.tune import grid_points, parse_grid
+    grid = parse_grid(["discount=[0.3, [0.6, 0.4]]", "concentration=[8]"])
+    assert grid == {"discount": [0.3, [0.6, 0.4]], "concentration": [8]}
+    assert grid_points(grid) == [{"discount": 0.3, "concentration": 8}, {"discount": [0.6, 0.4], "concentration": 8}]
+    with pytest.raises(ValueError):
+        parse_grid(["discount=0.3"])
+
+
 def test_changed_files_keeps_the_first_character():
     porcelain = " M benchmarks/runner.py\nM  phitoken/markov.py\n?? new.py\nR  old.py -> moved.py"
     assert runner.changed_files(porcelain) == [
