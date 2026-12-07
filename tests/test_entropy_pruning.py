@@ -377,7 +377,7 @@ def test_model_with_entropy_pruner():
     root = phit.MarkovNode()
     est = phit.InterpolatedEstimator(root)
     model = phit.MarkovModel(
-        root, phit.SlidingWindowSampler(width=4), est,
+        root, subsequence_sampler=phit.SlidingWindowSampler(width=4), probability_estimator=est,
         prune_threshold=30, max_nodes=60, when_full="prune", pruner=phit.EntropyPruner(est),
     )
     model.update("the quick brown fox jumps over the lazy dog "*5)

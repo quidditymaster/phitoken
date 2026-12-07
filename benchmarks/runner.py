@@ -404,12 +404,19 @@ def run_train_test_model(label, spec, dataset="enwik9", train_offset=0, train_le
         label, resolved, per_byte, chunk_stats, check_stats, timings, dataset, offset, chunk_size,
         check_every, train_offset, train_length,
     )
+    record["summary"].update(extra_stats(model))
     if save_per_byte:
         path = per_byte_path(record["run_id"])
         path.parent.mkdir(parents=True, exist_ok=True)
         np.save(path, per_byte.astype(np.float32))
         record["per_byte_cache"] = True
     return record
+
+
+def extra_stats(model):
+    """The model's stats other than its number of nodes, e.g. the sizes of
+    its PrunedPools."""
+    return {k: v for k, v in model.stats().items() if k != "nodes"}
 
 
 def train_test_record(label, resolved, per_byte, chunk_stats, check_stats, timings, dataset, offset,

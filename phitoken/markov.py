@@ -54,10 +54,14 @@ class MarkovNode(object):
     node's N, so the estimators know that none of the parent's later
     unrepresented continuations were this symbol.
 
+    pool is the index of the node's pool in a PrunedPools, which keeps the
+    symbols of its unrepresented continuations (shared with other nodes),
+    or None if it hasn't been given one.
+
     Subclasses which keep more statistics should declare their own __slots__
     and override update.
     """
-    __slots__ = ("N", "terminal_count", "unrepresented", "children", "prior_unrepresented")
+    __slots__ = ("N", "terminal_count", "unrepresented", "children", "prior_unrepresented", "pool")
 
     def __init__(self, N=0, terminal_count=0, unrepresented=0):
         self.N = N
@@ -65,6 +69,7 @@ class MarkovNode(object):
         self.unrepresented = unrepresented
         self.children = {}
         self.prior_unrepresented = 0
+        self.pool = None
 
     def make_child(self):
         """A new child node. Children should only be created with this."""
@@ -82,7 +87,7 @@ class MarkovNode(object):
                 return None
         return node
 
-    def update(self, seq, max_new_nodes=None):
+    def update(self, seq, max_new_nodes=None, pools=None):
         """Count one occurrence of seq starting from this node, incrementing
         N for this node and every node along the path and terminal_count for
         the node at the end of it.
@@ -90,17 +95,20 @@ class MarkovNode(object):
         If following seq would need more than max_new_nodes new nodes, the
         path stops at the last node which exists (or could be created) and
         the continuation out of it is counted in its unrepresented count
-        instead. The rest of seq is not counted.
+        instead (and its symbol in pools, if given, with this node taken as
+        the root). The rest of seq is not counted.
 
         Returns the number of newly created nodes."""
         n_created = 0
         node = self
         node.N += 1
-        for symbol in seq:
+        for i, symbol in enumerate(seq):
             child = node.children.get(symbol)
             if child is None:
                 if (max_new_nodes is not None) and n_created >= max_new_nodes:
                     node.unrepresented += 1
+                    if pools is not None:
+                        pools.add(node, i, seq[max(0, i - pools.context):i], symbol, 1)
                     return n_created
                 child = node.make_child()
                 node.children[symbol] = child
@@ -137,44 +145,130 @@ def count_subtree_nodes(root):
 
 
 #################
+# pruned symbol pools
+
+
+class PrunedPools(object):
+    """Distributions of the symbols of unrepresented continuations (pruned
+    children, or continuations which couldn't get a node), each shared by
+    many nodes, so the estimators know which symbols a node's unrepresented
+    count was made of without keeping them per node.
+
+    A node is given a pool the first time it gets an unrepresented count,
+    by a hash of its depth and the last `context` symbols of its path, so
+    the nodes sharing a pool are contexts of the same length which agree on
+    their most recent symbols (with n_pools=1 every node shares one global
+    pool, with context=0 there is one pool per depth, up to collisions).
+    The symbols of all of its unrepresented counts are added to that pool.
+
+    counts[i] is {symbol: count} for pool i (None while empty) and totals[i]
+    the sum of its counts. Every node with an unrepresented count from the
+    pruning functions or counters given these pools has a nonempty pool.
+    """
+
+    def __init__(self, n_pools=2**14, context=2):
+        """
+        n_pools: int
+          the number of pools the nodes are hashed into.
+        context: int
+          the number of most recent symbols of a node's path (along with its
+          depth) which decide its pool.
+        """
+        if n_pools < 1:
+            raise ValueError("n_pools must be at least 1")
+        if context < 0:
+            raise ValueError("context must be at least 0")
+        self.n_pools = n_pools
+        self.context = context
+        self.counts = [None]*n_pools
+        self.totals = [0]*n_pools
+
+    def pool_index(self, depth, suffix):
+        """The pool of a node of the given depth whose path ends with suffix
+        (its last min(depth, context) symbols)."""
+        if self.n_pools == 1:
+            return 0
+        #ints and tuples of them hash the same in every process
+        return hash((depth,) + tuple(suffix)) % self.n_pools
+
+    def add(self, node, depth, suffix, symbol, count):
+        """Count count unrepresented continuations of node (of the given
+        depth, with path ending in suffix) as symbol. The caller adds them to
+        node.unrepresented."""
+        pool = node.pool
+        if pool is None:
+            pool = node.pool = self.pool_index(depth, suffix)
+        counts = self.counts[pool]
+        if counts is None:
+            counts = self.counts[pool] = {}
+        counts[symbol] = counts.get(symbol, 0) + count
+        self.totals[pool] += count
+
+    def stats(self):
+        return {
+            "pools": sum(1 for c in self.counts if c is not None),
+            "pool_entries": sum(len(c) for c in self.counts if c is not None),
+        }
+
+    def __repr__(self):
+        return "PrunedPools(n_pools={}, context={})".format(self.n_pools, self.context)
+
+
+def _child_suffix(suffix, symbol, context):
+    """The last context symbols of a child's path, from its parent's."""
+    if context == 0:
+        return ()
+    suffix = suffix + (symbol,)
+    return suffix[-context:] if len(suffix) > context else suffix
+
+
+#################
 # pruning
 #
 # Pruning never changes the counts of the nodes which are kept. The N of a
 # removed child is added to the unrepresented count of its parent, so the
 # observed continuations of every node are conserved and the estimators
-# hand the removed mass to shorter contexts.
+# hand the removed mass to shorter contexts (or with PrunedPools, to the
+# pool of the parent).
 
 
-def _remove_child(node, symbol):
+def _remove_child(node, symbol, pools=None, depth=None, suffix=None):
     """Remove a child (and its subtree), moving its count into the
-    unrepresented count of node. Returns the removed child."""
+    unrepresented count of node (and its symbol into node's pool, given
+    node's depth and the last pools.context symbols of its path). Returns
+    the removed child."""
     child = node.children.pop(symbol)
     node.unrepresented += child.N
+    if pools is not None:
+        pools.add(node, depth, suffix, symbol, child.N)
     return child
 
 
-def prune_subtree_by_count(root, min_count):
+def prune_subtree_by_count(root, min_count, pools=None):
     """Remove every node (and its subtree) with N < min_count. Returns the
     number of nodes removed."""
     n_removed = 0
-    stack = [root]
+    context = 0 if pools is None else pools.context
+    stack = [(root, 0, ())]
     while stack:
-        node = stack.pop()
+        node, depth, suffix = stack.pop()
         for symbol in list(node.children):
             child = node.children[symbol]
             if child.N < min_count:
-                _remove_child(node, symbol)
+                _remove_child(node, symbol, pools, depth, suffix)
                 n_removed += count_subtree_nodes(child)
             else:
-                stack.append(child)
+                stack.append((child, depth + 1, _child_suffix(suffix, symbol, context)))
     return n_removed
 
 
-def prune_leaves(root, max_count=1):
+def prune_leaves(root, max_count=1, pools=None):
     """Remove every leaf below root with N <= max_count. Nodes which become
     leaves are kept until the next call. Returns the number of nodes
     removed."""
     n_removed = 0
+    if pools is not None:
+        return _prune_leaves_pooled(root, max_count, pools)
     stack = [root]
     while stack:
         node = stack.pop()
@@ -188,11 +282,30 @@ def prune_leaves(root, max_count=1):
     return n_removed
 
 
-def prune_to_size(root, max_nodes, n_nodes=None):
+def _prune_leaves_pooled(root, max_count, pools):
+    """prune_leaves, keeping track of the depth and path suffix of each
+    node for its pool."""
+    n_removed = 0
+    context = pools.context
+    stack = [(root, 0, ())]
+    while stack:
+        node, depth, suffix = stack.pop()
+        for symbol in list(node.children):
+            child = node.children[symbol]
+            if (not child.children) and child.N <= max_count:
+                _remove_child(node, symbol, pools, depth, suffix)
+                n_removed += 1
+            elif child.children:
+                stack.append((child, depth + 1, _child_suffix(suffix, symbol, context)))
+    return n_removed
+
+
+def prune_to_size(root, max_nodes, n_nodes=None, pools=None):
     """Remove all leaves with N == 1 and repeat until the tree has at most
     max_nodes nodes. If a pass removes nothing, the threshold is raised to
     the smallest leaf count. The counts of removed leaves move into the
-    unrepresented counts of their parents (see prune_leaves).
+    unrepresented counts of their parents (see prune_leaves), and their
+    symbols into the parents' pools if pools (a PrunedPools) is given.
 
     n_nodes is the current number of nodes in the tree, counted if not
     given. Returns the number of nodes removed."""
@@ -203,7 +316,7 @@ def prune_to_size(root, max_nodes, n_nodes=None):
     n_removed = 0
     max_count = 1
     while n_nodes - n_removed > max_nodes:
-        n_pass = prune_leaves(root, max_count)
+        n_pass = prune_leaves(root, max_count, pools)
         if n_pass == 0:
             max_count = min(
                 node.N for node in iter_nodes(root)
@@ -279,8 +392,8 @@ class CountPruner(object):
     """Prune to size by removing the leaves with the smallest counts, see
     prune_to_size."""
 
-    def __call__(self, root, max_nodes, n_nodes=None):
-        return prune_to_size(root, max_nodes, n_nodes)
+    def __call__(self, root, max_nodes, n_nodes=None, pools=None):
+        return prune_to_size(root, max_nodes, n_nodes, pools)
 
     def __repr__(self):
         return "CountPruner()"
@@ -315,9 +428,11 @@ class EntropyPruner(object):
         removal = self.estimator.score_node(lower, len(path), node, vocab_size, only=symbol)[2]
         return node.continuation_count*removal[symbol]/math.log(2)
 
-    def __call__(self, root, max_nodes, n_nodes=None):
+    def __call__(self, root, max_nodes, n_nodes=None, pools=None):
         """Prune root down to max_nodes nodes. Returns the number of nodes
         removed."""
+        if pools is not None or getattr(self.estimator, "pools", None) is not None:
+            raise NotImplementedError("entropy pruning doesn't support PrunedPools yet")
         if root is not self.estimator.root:
             raise ValueError("the estimator must be on the tree being pruned")
         if max_nodes < 1:
@@ -794,6 +909,20 @@ class InterpolatedEstimator(object):
     new ones. Excluding costs a sum over the children of the context nodes
     with unrepresented counts.
 
+    With pools (a PrunedPools, which the counter must fill), the
+    unrepresented count is instead given out by the node's pool,
+
+        p_k(s) = (max(c_k(s) - discount_k, 0) + w_k*p_{k-1}(s) + (1 - e_k)*u_k*q_k(s))/(C_k + concentration_k)
+        w_k = concentration_k + discount_k*d_k + e_k*u_k
+
+    with q_k the normalized counts of the pool and e_k the pool_discount,
+    the fraction of the unrepresented count given to the shorter context
+    (as the discount does for the counts of the children, which pruned
+    counts would otherwise not have). This costs one lookup per level
+    whatever the number of children. (A node with an unrepresented count but no pool, e.g. from
+    a tree pruned without the pools, shares it out as with
+    exclude_children=False.)
+
     Since the children's N plus u_k sum to C_k for trees filled by
     MarkovNode.update or SuffixCounter and pruned by the pruning functions
     here, the probabilities sum to 1.
@@ -804,7 +933,7 @@ class InterpolatedEstimator(object):
     """
 
     def __init__(self, root, discount=0.75, concentration=1.0, vocab_size=None, max_context=None,
-                 exclude_children=True, exclude_late_children=False):
+                 exclude_children=True, exclude_late_children=False, pools=None, pool_discount=0.0):
         """
         root: MarkovNode
         discount: float or list of floats
@@ -825,8 +954,21 @@ class InterpolatedEstimator(object):
         exclude_late_children: bool
           treat every child as if it had existed before any unrepresented
           continuations were counted, so none of them get any.
+        pools: PrunedPools, optional
+          give the unrepresented counts out by the pools of the nodes
+          instead, exclude_children and exclude_late_children must be False.
+        pool_discount: float or list of floats
+          with pools, the fraction of the unrepresented count of a node given
+          to the shorter context instead of the node's pool, between 0 and
+          1. A list works as for discount.
         """
+        if (pools is not None) and (exclude_children or exclude_late_children):
+            raise ValueError("pools replace exclude_children and exclude_late_children, which must be False")
         self.root = root
+        self.pools = pools
+        self.pool_discounts = self._as_list(pool_discount, "pool_discount")
+        if not all(0 <= e <= 1 for e in self.pool_discounts):
+            raise ValueError("pool_discount must be between 0 and 1")
         self.discounts = self._as_list(discount, "discount")
         self.concentrations = self._as_list(concentration, "concentration")
         self._parameters = {}
@@ -872,9 +1014,11 @@ class InterpolatedEstimator(object):
 
     #A chain of context nodes is turned into levels, one tuple per node with
     #observed continuations, (children, discount, child_weight, other_weight,
-    #late_weights, total), from which the probability of any symbol follows
-    #in one pass. late_weights is None or {symbol: weight} for the children
-    #with their own share of the unrepresented count.
+    #late_weights, total, pool, pool_weight), from which the probability of
+    #any symbol follows in one pass. late_weights is None or {symbol:
+    #weight} for the children with their own share of the unrepresented
+    #count. pool is None or the node's pool counts {symbol: count}, which
+    #add pool_weight*count to the numerator of the symbol.
 
     def _weights_from(self, shared, unrepresented, late, other_mass):
         """(child_weight, other_weight, late_weights), see the levels."""
@@ -926,6 +1070,18 @@ class InterpolatedEstimator(object):
         children = node.children
         shared = concentration + discount*len(children)
         unrepresented = node.unrepresented
+        if self.pools is not None:
+            pool, pool_weight = None, 0.0
+            if unrepresented:
+                index = node.pool
+                counts = None if index is None else self.pools.counts[index]
+                if counts:
+                    to_lower = self.pool_discounts[min(depth, len(self.pool_discounts) - 1)]*unrepresented
+                    shared += to_lower
+                    pool, pool_weight = counts, (unrepresented - to_lower)/self.pools.totals[index]
+                else:
+                    shared += unrepresented
+            return (children, discount, shared, shared, None, n_continued + concentration, pool, pool_weight)
         if unrepresented and self.exclude_children:
             if vocab_size is not None:
                 late, other_mass = self._uniform_lower_terms(node, vocab_size)
@@ -939,7 +1095,7 @@ class InterpolatedEstimator(object):
             weights = self._weights_from(shared, unrepresented, late, other_mass)
         else:
             weights = self._weights_from(shared, unrepresented, (), 0.0)
-        return (children, discount) + weights + (n_continued + concentration,)
+        return (children, discount) + weights + (n_continued + concentration, None, 0.0)
 
     def extend_levels(self, levels, depth, node, vocab_size=None):
         """levels with the context node of the given depth added on top."""
@@ -970,15 +1126,18 @@ class InterpolatedEstimator(object):
                 j -= 1
             prob = 1.0/vocab_size if j < 0 else memo[j][symbol]
             for i in range(j + 1, len(levels)):
-                children, discount, child_weight, other_weight, late_weights, total = levels[i]
+                children, discount, child_weight, other_weight, late_weights, total, pool, pool_weight = levels[i]
                 child = children.get(symbol)
                 if child is None:
-                    prob = other_weight*prob/total
+                    prob = other_weight*prob
                 else:
                     weight = child_weight
                     if late_weights is not None:
                         weight = late_weights.get(symbol, child_weight)
-                    prob = (max(child.N - discount, 0) + weight*prob)/total
+                    prob = max(child.N - discount, 0) + weight*prob
+                if pool is not None:
+                    prob += pool_weight*pool.get(symbol, 0)
+                prob /= total
                 memo[i][symbol] = prob
             return prob
 
@@ -988,8 +1147,7 @@ class InterpolatedEstimator(object):
             top = len(levels) - 1
             known = memo[top]
             below = memo[top - 1] if top > 0 else None
-            _, discount, child_weight, other_weight, late_weights, total = levels[top]
-            top_children = levels[top][0]
+            top_children, discount, child_weight, other_weight, late_weights, total, pool, pool_weight = levels[top]
             out = []
             for symbol in children:
                 prob = known.get(symbol)
@@ -1000,12 +1158,15 @@ class InterpolatedEstimator(object):
                     else:
                         child = top_children.get(symbol)
                         if child is None:
-                            prob = other_weight*prev/total
+                            prob = other_weight*prev
                         else:
                             weight = child_weight
                             if late_weights is not None:
                                 weight = late_weights.get(symbol, child_weight)
-                            prob = (max(child.N - discount, 0) + weight*prev)/total
+                            prob = max(child.N - discount, 0) + weight*prev
+                        if pool is not None:
+                            prob += pool_weight*pool.get(symbol, 0)
+                        prob /= total
                         known[symbol] = prob
                 out.append(prob)
             return out
@@ -1021,15 +1182,18 @@ class InterpolatedEstimator(object):
     @staticmethod
     def _level_prob(levels, symbol, vocab_size):
         prob = 1.0/vocab_size
-        for children, discount, child_weight, other_weight, late_weights, total in levels:
+        for children, discount, child_weight, other_weight, late_weights, total, pool, pool_weight in levels:
             child = children.get(symbol)
             if child is None:
-                prob = other_weight*prob/total
+                prob = other_weight*prob
             else:
                 weight = child_weight
                 if late_weights is not None:
                     weight = late_weights.get(symbol, child_weight)
-                prob = (max(child.N - discount, 0) + weight*prob)/total
+                prob = max(child.N - discount, 0) + weight*prob
+            if pool is not None:
+                prob += pool_weight*pool.get(symbol, 0)
+            prob /= total
         return prob
 
     def symbol_prob(self, context_nodes, symbol):
@@ -1081,6 +1245,8 @@ class InterpolatedEstimator(object):
         known is optional, {symbol: prediction of levels} for some symbols,
         e.g. the predictions returned for the next shorter context, which
         saves computing them again."""
+        if self.pools is not None:
+            raise NotImplementedError("removal costs with PrunedPools aren't implemented yet")
         if vocab_size is None:
             vocab_size = self.n_symbols()
         discount, concentration = self.parameters(depth)
@@ -1164,6 +1330,8 @@ class _SizeLimited(object):
                            (the leaves with the smallest counts go first),
                            EntropyPruner removes the leaves which change the
                            predictions least.
+      pools                a PrunedPools (or None) which gets the symbols of
+                           every unrepresented continuation, see PrunedPools.
 
     For example with prune_threshold=2**16, growth_factor=2 and
     max_nodes=2**20 the tree is pruned at 2**16, 2**17, 2**18 and 2**19 nodes
@@ -1176,7 +1344,7 @@ class _SizeLimited(object):
     """
 
     def _init_size_limit(self, max_nodes, prune_threshold, growth_factor, track_nodes=False,
-                         when_full="freeze", full_prune_fraction=0.25, pruner=None):
+                         when_full="freeze", full_prune_fraction=0.25, pruner=None, pools=None):
         if (max_nodes is not None) and max_nodes < 1:
             raise ValueError("max_nodes must be at least 1")
         if (prune_threshold is not None) and prune_threshold < 1:
@@ -1192,6 +1360,7 @@ class _SizeLimited(object):
         self.when_full = when_full
         self.full_prune_fraction = full_prune_fraction
         self.pruner = pruner
+        self.pools = pools
         self.prune_threshold = None
         self._set_prune_threshold(prune_threshold)
         self.n_nodes = None
@@ -1238,10 +1407,11 @@ class _SizeLimited(object):
         """Prune the tree down to at most max_nodes nodes with the pruner.
         Returns the number of removed nodes."""
         n_nodes = count_subtree_nodes(self.root)
-        if self.pruner is None:
-            n_removed = prune_to_size(self.root, max_nodes, n_nodes)
+        pruner = prune_to_size if self.pruner is None else self.pruner
+        if self.pools is None:
+            n_removed = pruner(self.root, max_nodes, n_nodes)
         else:
-            n_removed = self.pruner(self.root, max_nodes, n_nodes)
+            n_removed = pruner(self.root, max_nodes, n_nodes, pools=self.pools)
         if self.n_nodes is not None:
             self.n_nodes = n_nodes - n_removed
         return n_removed
@@ -1256,7 +1426,9 @@ class MarkovModel(_SizeLimited):
     def __init__(
         self,
         root=None,
+        *,
         subsequence_sampler=None,
+        pools=None,
         probability_estimator=None,
         max_nodes=None,
         prune_threshold=None,
@@ -1272,6 +1444,9 @@ class MarkovModel(_SizeLimited):
         subsequence_sampler: optional
           decides which subsequences update counts, by default a
           NovelSubsequenceSampler on root.
+        pools: PrunedPools, optional
+          see _SizeLimited, before the estimator so its spec can refer to
+          them.
         probability_estimator: optional
           by default a LongestMatchingPrefixEstimator on root.
         max_nodes: int, optional
@@ -1300,6 +1475,7 @@ class MarkovModel(_SizeLimited):
         self._init_size_limit(
             max_nodes, prune_threshold, growth_factor,
             when_full=when_full, full_prune_fraction=full_prune_fraction, pruner=pruner,
+            pools=pools,
         )
 
     def update(self, seq):
@@ -1308,7 +1484,7 @@ class MarkovModel(_SizeLimited):
         Returns the number of newly created nodes."""
         n_created = 0
         for subseq in self.subsequence_sampler(seq):
-            n_new = self.root.update(subseq, max_new_nodes=self._max_new_nodes())
+            n_new = self.root.update(subseq, max_new_nodes=self._max_new_nodes(), pools=self.pools)
             n_created += n_new
             self._count_new_nodes(n_new)
         return n_created
@@ -1332,7 +1508,10 @@ class MarkovModel(_SizeLimited):
 
     def stats(self):
         n_nodes = self.n_nodes if self.n_nodes is not None else count_subtree_nodes(self.root)
-        return {"nodes": n_nodes}
+        stats = {"nodes": n_nodes}
+        if self.pools is not None:
+            stats.update(self.pools.stats())
+        return stats
 
 
 class SuffixCounter(_SizeLimited):
@@ -1368,6 +1547,7 @@ class SuffixCounter(_SizeLimited):
         growth_factor=2.0,
         when_full="freeze",
         full_prune_fraction=0.25,
+        pools=None,
     ):
         """
         max_depth: int
@@ -1377,7 +1557,7 @@ class SuffixCounter(_SizeLimited):
           the tree, a new node_class() by default.
         node_class: type
           the node type of a new tree.
-        max_nodes, prune_threshold, growth_factor, when_full, full_prune_fraction:
+        max_nodes, prune_threshold, growth_factor, when_full, full_prune_fraction, pools:
           see _SizeLimited. The pruner is the default (prune_to_size) unless
           a StreamingMarkovModel is given another one.
         """
@@ -1394,7 +1574,7 @@ class SuffixCounter(_SizeLimited):
         self._history = collections.deque(maxlen=max_depth - 1)
         self._init_size_limit(
             max_nodes, prune_threshold, growth_factor, track_nodes=True,
-            when_full=when_full, full_prune_fraction=full_prune_fraction,
+            when_full=when_full, full_prune_fraction=full_prune_fraction, pools=pools,
         )
 
     def context_nodes(self, max_context=None):
@@ -1430,6 +1610,8 @@ class SuffixCounter(_SizeLimited):
             if child is None:
                 if (max_new_nodes is not None) and n_created >= max_new_nodes:
                     node.unrepresented += 1
+                    if self.pools is not None:
+                        self._pool_unrepresented(node, depth, symbol)
                     continue
                 child = node.make_child()
                 node.children[symbol] = child
@@ -1443,6 +1625,14 @@ class SuffixCounter(_SizeLimited):
         if self._count_new_nodes(n_created):
             self._find_open_windows()
         return n_created
+
+    def _pool_unrepresented(self, node, depth, symbol):
+        """Add a continuation of the node of the open window of the given
+        depth (before symbol is added to the history) to its pool."""
+        history = self._history
+        k = min(depth, self.pools.context)
+        suffix = [history[i] for i in range(len(history) - k, len(history))]
+        self.pools.add(node, depth, suffix, symbol, 1)
 
     def _find_open_windows(self):
         """Re-find the nodes of the open windows after a prune, closing the
@@ -1538,4 +1728,7 @@ class StreamingMarkovModel(object):
         return self.estimator.probs_from_context_nodes(context_nodes, list(symbols))
 
     def stats(self):
-        return {"nodes": self.counter.n_nodes}
+        stats = {"nodes": self.counter.n_nodes}
+        if self.counter.pools is not None:
+            stats.update(self.counter.pools.stats())
+        return stats

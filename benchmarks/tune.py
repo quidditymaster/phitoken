@@ -18,7 +18,8 @@ import time
 
 from . import data as bench_data
 from .runner import (
-    TRAIN_TEST, BenchmarkError, append_record, check_interface, score_test, train_test_record,
+    TRAIN_TEST, BenchmarkError, append_record, check_interface, extra_stats, score_test,
+    train_test_record,
 )
 from .spec import build, resolve
 
@@ -142,6 +143,7 @@ def tune(label, spec, grid, dataset="enwik9", train_offset=0, train_length=8*2**
     log("{} trained on {} bytes in {:.1f}s, nodes {}, scoring {} grid points".format(
         label, train_length, train_seconds, model.stats().get("nodes"), len(points)))
 
+    stats = extra_stats(model)
     _shared["model"] = model
     _shared["test"] = data
     work = [(point_spec, name, chunk_size, check_every) for point_spec in point_specs]
@@ -162,6 +164,7 @@ def tune(label, spec, grid, dataset="enwik9", train_offset=0, train_length=8*2**
             label, point_spec, per_byte, chunk_stats, check_stats, timings, dataset, offset,
             chunk_size, check_every, train_offset, train_length,
         )
+        point_record["summary"].update(stats)
         point_record["tuning"] = {"base_label": label, "params": params, "grid": grid, "shared_training": True}
         if record:
             append_record(point_record, force_local=force_local, tuning=True)

@@ -16,6 +16,7 @@ from .markov import (
     InterpolatedEstimator,
     CountPruner,
     EntropyPruner,
+    PrunedPools,
     leaf_removal_costs,
     ney_discount,
     matching_context_nodes,
