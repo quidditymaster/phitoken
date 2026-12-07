@@ -1,4 +1,5 @@
 from . import sequence_models
+from .dirichlet import expected_kl
 from .special_symbols import SpecialSymbol, is_special
 from .splitters import ByteSplitter
 from .partition_optimization import PartitionOptimizer
