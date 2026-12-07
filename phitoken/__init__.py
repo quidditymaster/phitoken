@@ -17,6 +17,7 @@ from .markov import (
     CountPruner,
     EntropyPruner,
     PrunedPools,
+    PoolCostPruner,
     leaf_removal_costs,
     ney_discount,
     matching_context_nodes,

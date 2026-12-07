@@ -139,6 +139,12 @@ CONFIGS = {
     "interp-o6-cap1M-refill-pools64k-j2-d0.6-c24": interpolated(
         6, discount=0.6, concentration=24.0, pools=(2**16, 2), **CAP_1M, **REFILL
     ),
+    #the same with admission, a context only gets a new child once it has
+    #been seen twice (about 3x faster training, the same bits/byte on
+    #enwik9[0:8MiB] train-test, where its estimator tuning agreed)
+    "interp-o6-cap1M-refill-pools64k-j2-admit2-d0.6-c24": interpolated(
+        6, discount=0.6, concentration=24.0, pools=(2**16, 2), min_count_to_extend=2, **CAP_1M, **REFILL
+    ),
     "longest-o4": longest_match(4),
     #train-test protocol only (python -m benchmarks run ... --train-length ...)
     "batch-sliding-o6-d0.3-c16": batch_interpolated(6, "sliding", discount=0.3, concentration=16.0),

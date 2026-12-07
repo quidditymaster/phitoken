@@ -6,8 +6,8 @@
                        LongestMatchingPrefixEstimator uses the single longest
                        matching context, InterpolatedEstimator mixes all of
                        the matching context lengths.
-  pruners              CountPruner and EntropyPruner choose which leaves to
-                       remove when a tree has to shrink.
+  pruners              CountPruner, EntropyPruner and PoolCostPruner choose
+                       which leaves to remove when a tree has to shrink.
   MarkovModel          ties a root, a sampler and an estimator together.
   SuffixCounter        counts the n-grams of a stream one symbol at a time.
   StreamingMarkovModel predicts each symbol of a stream, then counts it.
@@ -87,14 +87,15 @@ class MarkovNode(object):
                 return None
         return node
 
-    def update(self, seq, max_new_nodes=None, pools=None):
+    def update(self, seq, max_new_nodes=None, pools=None, min_count_to_extend=1):
         """Count one occurrence of seq starting from this node, incrementing
         N for this node and every node along the path and terminal_count for
         the node at the end of it.
 
-        If following seq would need more than max_new_nodes new nodes, the
-        path stops at the last node which exists (or could be created) and
-        the continuation out of it is counted in its unrepresented count
+        If following seq would need more than max_new_nodes new nodes, or a
+        new child of a node (other than this one) whose N, this occurrence
+        included, is below min_count_to_extend, the path stops at that node
+        and the continuation out of it is counted in its unrepresented count
         instead (and its symbol in pools, if given, with this node taken as
         the root). The rest of seq is not counted.
 
@@ -105,7 +106,8 @@ class MarkovNode(object):
         for i, symbol in enumerate(seq):
             child = node.children.get(symbol)
             if child is None:
-                if (max_new_nodes is not None) and n_created >= max_new_nodes:
+                if ((max_new_nodes is not None) and n_created >= max_new_nodes) or (
+                        i and node.N < min_count_to_extend):
                     node.unrepresented += 1
                     if pools is not None:
                         pools.add(node, i, seq[max(0, i - pools.context):i], symbol, 1)
@@ -397,6 +399,81 @@ class CountPruner(object):
 
     def __repr__(self):
         return "CountPruner()"
+
+
+class PoolCostPruner(object):
+    """Prune to size by removing the leaves whose counts their parent's
+    PrunedPools pool would reconstruct best, an O(1) cost per leaf.
+
+    Removing the leaf for symbol s with count c from a node with
+    unrepresented count u puts c into the node's pool. Of the node's u + c
+    unrepresented continuations (at least) c were s, the pool afterwards
+    says a fraction q'(s) = (pool[s] + c)/(pool total + c) of them are, so
+    the cost is
+
+        c*log((c/(u + c))/q'(s))
+
+    (clipped at 0), the extra nats for the c continuations if they were
+    coded by the pool's share of the unrepresented count instead of their
+    own count. It is 0 for a node whose pool holds only its own pruned
+    counts, which reconstructs them exactly. Ties go to the smaller count,
+    then the deeper leaf.
+
+    Each round scores every leaf against the pools as they are and removes
+    the cheapest ones, up to the number still needed. If that isn't enough
+    (fewer leaves than nodes to remove), the nodes which became leaves are
+    scored in the next round. Needs the pools (see _SizeLimited).
+    """
+
+    def __call__(self, root, max_nodes, n_nodes=None, pools=None):
+        if pools is None:
+            raise ValueError("PoolCostPruner needs PrunedPools")
+        if max_nodes < 1:
+            raise ValueError("max_nodes must be at least 1")
+        if n_nodes is None:
+            n_nodes = count_subtree_nodes(root)
+        n_removed = 0
+        while n_nodes - n_removed > max_nodes:
+            leaves = self.leaf_costs(root, pools)
+            if not leaves:
+                break
+            leaves.sort(key=lambda leaf: leaf[:3])
+            for _, _, _, node, depth, suffix, symbol in leaves[:n_nodes - n_removed - max_nodes]:
+                _remove_child(node, symbol, pools, depth, suffix)
+            n_removed += min(len(leaves), n_nodes - n_removed - max_nodes)
+        return n_removed
+
+    @staticmethod
+    def leaf_costs(root, pools):
+        """[(cost, count, -depth, parent, parent depth, parent suffix,
+        symbol)] for every leaf below root."""
+        log = math.log
+        context = pools.context
+        counts, totals = pools.counts, pools.totals
+        leaves = []
+        stack = [(root, 0, ())]
+        while stack:
+            node, depth, suffix = stack.pop()
+            if not node.children:
+                continue
+            index = node.pool
+            if index is None:
+                index = pools.pool_index(depth, suffix)
+            pool = counts[index]
+            total = totals[index]
+            u = node.unrepresented
+            for symbol, child in node.children.items():
+                if child.children:
+                    stack.append((child, depth + 1, _child_suffix(suffix, symbol, context)))
+                    continue
+                c = child.N
+                in_pool = 0 if pool is None else pool.get(symbol, 0)
+                cost = c*log(c*(total + c)/((u + c)*(in_pool + c)))
+                leaves.append((max(cost, 0.0), c, -depth - 1, node, depth, suffix, symbol))
+        return leaves
+
+    def __repr__(self):
+        return "PoolCostPruner()"
 
 
 class EntropyPruner(object):
@@ -1436,6 +1513,7 @@ class MarkovModel(_SizeLimited):
         when_full="freeze",
         full_prune_fraction=0.25,
         pruner=None,
+        min_count_to_extend=1,
     ):
         """
         root: MarkovNode, optional
@@ -1459,6 +1537,10 @@ class MarkovModel(_SizeLimited):
           be greater than 1.
         when_full, full_prune_fraction, pruner:
           see _SizeLimited.
+        min_count_to_extend: int
+          a node other than the root only gets a new child once its N (the
+          current occurrence included) is at least this, see
+          MarkovNode.update and SuffixCounter.
 
         A sampler or estimator which looks at the tree should be built on the
         same root.
@@ -1472,6 +1554,9 @@ class MarkovModel(_SizeLimited):
         self.root = root
         self.subsequence_sampler = subsequence_sampler
         self.probability_estimator = probability_estimator
+        if min_count_to_extend < 1:
+            raise ValueError("min_count_to_extend must be at least 1")
+        self.min_count_to_extend = min_count_to_extend
         self._init_size_limit(
             max_nodes, prune_threshold, growth_factor,
             when_full=when_full, full_prune_fraction=full_prune_fraction, pruner=pruner,
@@ -1484,7 +1569,10 @@ class MarkovModel(_SizeLimited):
         Returns the number of newly created nodes."""
         n_created = 0
         for subseq in self.subsequence_sampler(seq):
-            n_new = self.root.update(subseq, max_new_nodes=self._max_new_nodes(), pools=self.pools)
+            n_new = self.root.update(
+                subseq, max_new_nodes=self._max_new_nodes(), pools=self.pools,
+                min_count_to_extend=self.min_count_to_extend,
+            )
             n_created += n_new
             self._count_new_nodes(n_new)
         return n_created
@@ -1548,6 +1636,7 @@ class SuffixCounter(_SizeLimited):
         when_full="freeze",
         full_prune_fraction=0.25,
         pools=None,
+        min_count_to_extend=1,
     ):
         """
         max_depth: int
@@ -1560,7 +1649,17 @@ class SuffixCounter(_SizeLimited):
         max_nodes, prune_threshold, growth_factor, when_full, full_prune_fraction, pools:
           see _SizeLimited. The pruner is the default (prune_to_size) unless
           a StreamingMarkovModel is given another one.
+        min_count_to_extend: int
+          a node other than the root only gets a new child once its N (the
+          current occurrence included) is at least this. Otherwise the
+          continuation is counted as unrepresented (and in its pool) and the
+          window is closed, so with 2 each occurrence of a context extends
+          it by at most one new node, and rare deep contexts never get
+          nodes which would only be pruned again.
         """
+        if min_count_to_extend < 1:
+            raise ValueError("min_count_to_extend must be at least 1")
+        self.min_count_to_extend = min_count_to_extend
         if max_depth < 1:
             raise ValueError("max_depth must be at least 1")
         if root is None:
@@ -1596,6 +1695,7 @@ class SuffixCounter(_SizeLimited):
         """Count symbol as the next symbol of the stream. Returns the number
         of newly created nodes."""
         max_new_nodes = self._max_new_nodes()
+        min_count = self.min_count_to_extend
         n_created = 0
         max_depth = self.max_depth
         root = self.root
@@ -1608,7 +1708,8 @@ class SuffixCounter(_SizeLimited):
                 node.terminal_count -= 1
             child = node.children.get(symbol)
             if child is None:
-                if (max_new_nodes is not None) and n_created >= max_new_nodes:
+                if ((max_new_nodes is not None) and n_created >= max_new_nodes) or (
+                        depth and node.N < min_count):
                     node.unrepresented += 1
                     if self.pools is not None:
                         self._pool_unrepresented(node, depth, symbol)

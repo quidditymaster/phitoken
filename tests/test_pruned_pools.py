@@ -116,3 +116,86 @@ def test_pools_need_exclusion_off_and_no_entropy_pruning():
     est = pooled_estimator(root, phit.PrunedPools())
     with pytest.raises(NotImplementedError):
         phit.EntropyPruner(est)(root, 1)
+
+
+#################
+# admission: contexts only get children once they have been seen enough
+
+
+@pytest.mark.parametrize("min_count", [2, 3])
+@pytest.mark.parametrize("with_pools", [False, True])
+def test_admission_in_the_suffix_counter(min_count, with_pools):
+    data = sample_bytes(4000, seed=6)
+    pools = phit.PrunedPools(256, 2) if with_pools else None
+    full = counted(data, max_depth=5)
+    gated = counted(data, max_depth=5, min_count_to_extend=min_count, pools=pools)
+    assert gated.root.N == full.root.N == len(data)
+    assert gated.n_nodes == len(list(iter_nodes(gated.root))) < full.n_nodes
+    assert_consistent(gated.root)
+    for path, node in node_paths(gated.root):
+        if path and node.children:
+            assert node.N >= min_count
+        #occurrences before a node was created went to its parent's
+        #unrepresented count
+        assert node.N <= full.root.walk(path).N
+    est = pooled_estimator(gated.root, pools) if with_pools else phit.InterpolatedEstimator(gated.root, vocab_size=256)
+    if with_pools:
+        assert_pools_match(gated.root, pools)
+    for end in range(0, len(data), 131):
+        probs = est.probs_from_context_nodes(matching_context_nodes(gated.root, data, end), range(256))
+        assert math.fsum(probs) == pytest.approx(1.0, abs=1e-10)
+
+
+def test_admission_in_the_batch_model():
+    data = sample_bytes(3000, seed=7)
+    root = phit.MarkovNode()
+    pools = phit.PrunedPools(256, 1)
+    model = phit.MarkovModel(
+        root, subsequence_sampler=phit.SlidingWindowSampler(width=5), pools=pools,
+        probability_estimator=pooled_estimator(root, pools), min_count_to_extend=2,
+    )
+    model.train(data)
+    assert_consistent(root)
+    assert_pools_match(root, pools)
+    assert all(node.N >= 2 for path, node in node_paths(root) if path and node.children)
+    with pytest.raises(ValueError):
+        phit.SuffixCounter(3, min_count_to_extend=0)
+
+
+#################
+# pool cost pruning
+
+
+def test_pool_cost_pruner_keeps_what_the_pool_cant_reconstruct():
+    root = phit.MarkovNode()
+    for seq in ["xa", "xb", "ya", "yc", "yc"]:
+        root.update(seq)
+    #x and y share the one pool, which has seen lots of a and no b or c
+    pools = phit.PrunedPools(n_pools=1, context=0)
+    pools.counts[0], pools.totals[0] = {"a": 50}, 50
+    costs = {(node is root.walk("x"), symbol): cost for cost, _, _, node, _, _, symbol in
+             phit.PoolCostPruner.leaf_costs(root, pools)}
+    assert costs[(True, "a")] == costs[(False, "a")] == 0.0
+    assert costs[(True, "b")] > 0 and costs[(False, "c")] > costs[(True, "b")]
+    phit.PoolCostPruner()(root, 5, pools=pools)
+    assert sorted(root.walk("x").children) == ["b"] and sorted(root.walk("y").children) == ["c"]
+    assert pools.counts[0] == {"a": 52}
+
+
+def test_pool_cost_pruning_on_a_stream():
+    data = sample_bytes(6000, seed=8)
+    pools = phit.PrunedPools(2**10, 2)
+    counter = phit.SuffixCounter(max_depth=5, max_nodes=500, prune_threshold=100, when_full="prune",
+                                 pools=pools)
+    est = pooled_estimator(counter.root, pools)
+    model = phit.StreamingMarkovModel(counter, est, pruner=phit.PoolCostPruner())
+    for i in range(0, len(data), 500):
+        model.process(data[i:i + 500])
+        assert counter.n_nodes == len(list(iter_nodes(counter.root))) <= 500
+        assert_consistent(counter.root)
+        assert_pools_match(counter.root, pools)
+        assert math.fsum(model.next_distribution(range(256))) == pytest.approx(1.0, abs=1e-10)
+    #pruning down past the leaves takes several rounds
+    assert phit.PoolCostPruner()(counter.root, 20, pools=pools) == counter.n_nodes - 20
+    with pytest.raises(ValueError):
+        phit.PoolCostPruner()(counter.root, 10)
