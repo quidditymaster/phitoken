@@ -162,6 +162,60 @@ def test_admission_in_the_batch_model():
         phit.SuffixCounter(3, min_count_to_extend=0)
 
 
+@pytest.mark.parametrize("min_count", [2, 3])
+def test_admission_pools_hold_exactly_the_refused_continuations(min_count):
+    data = sample_bytes(4000, seed=9)
+    pools = phit.PrunedPools(256, 2, admission="hashed")
+    counter = counted(data, max_depth=5, min_count_to_extend=min_count, pools=pools)
+    #no pruning, so every refused continuation is still in a live node
+    assert sum(pools.n_refused(node, len(path)) for path, node in node_paths(counter.root)) == \
+        sum(pools.admission_totals) > 0
+    #with min_count_to_extend 1 nothing is refused, so nothing changes
+    plain, gated = phit.PrunedPools(256, 2), phit.PrunedPools(256, 2, admission="global")
+    a = counted(data, max_depth=5, max_nodes=500, pools=plain)
+    b = counted(data, max_depth=5, max_nodes=500, pools=gated)
+    assert sum(gated.admission_totals) == 0
+    est_a, est_b = pooled_estimator(a.root, plain), pooled_estimator(b.root, gated)
+    for end in range(0, len(data), 211):
+        assert est_a.prob_from_context_nodes(matching_context_nodes(a.root, data, end), data[end]) == \
+            est_b.prob_from_context_nodes(matching_context_nodes(b.root, data, end), data[end])
+
+
+@pytest.mark.parametrize("admission", ["global", "hashed"])
+@pytest.mark.parametrize("when_full", ["freeze", "prune"])
+@pytest.mark.parametrize("min_count", [2, 3])
+def test_streams_with_admission_pools_stay_normalized(admission, when_full, min_count):
+    data = sample_bytes(4000, seed=10)
+    pools = phit.PrunedPools(64, 1, admission=admission)
+    counter = counted(data, max_depth=5, prune_threshold=150, growth_factor=1.5, max_nodes=600,
+                      when_full=when_full, pools=pools, min_count_to_extend=min_count)
+    assert_consistent(counter.root)
+    assert pools.stats()["admission_pool_entries"] > 0
+    est = pooled_estimator(counter.root, pools, discount=0.5, concentration=1.0, pool_discount=0.3)
+    for end in range(0, len(data), 97):
+        nodes = matching_context_nodes(counter.root, data, end)
+        probs = est.probs_from_context_nodes(nodes, range(256))
+        assert math.fsum(probs) == pytest.approx(1.0, abs=1e-10)
+        assert probs[data[end]] == pytest.approx(est.prob_from_context_nodes(nodes, data[end]), rel=1e-12)
+
+
+def test_batch_model_with_admission_pools_stays_normalized():
+    data = sample_bytes(3000, seed=11)
+    root = phit.MarkovNode()
+    pools = phit.PrunedPools(256, 1, admission="hashed")
+    model = phit.MarkovModel(
+        root, subsequence_sampler=phit.SlidingWindowSampler(width=5), pools=pools,
+        probability_estimator=pooled_estimator(root, pools), min_count_to_extend=2,
+        prune_threshold=200, max_nodes=800,
+    )
+    model.train(data)
+    assert pools.min_count_to_extend == 2 and model.stats()["admission_pool_entries"] > 0
+    for end in range(1, len(data), 101):
+        assert math.fsum(model.distribution(data, end, range(256))) == pytest.approx(1.0, abs=1e-10)
+    with pytest.raises(ValueError):
+        phit.PrunedPools(admission="per-node")
+
+
 #################
 # pool cost pruning
 

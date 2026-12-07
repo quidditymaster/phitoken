@@ -7,15 +7,18 @@ should not be changed to mean a different model.
 ENTROPY_PRUNER = {"class": "phitoken.markov.EntropyPruner", "args": {"estimator": {"ref": "estimator"}}}
 
 
-def pools_spec(n_pools, context):
-    return {"class": "phitoken.markov.PrunedPools", "args": {"n_pools": n_pools, "context": context}}
+def pools_spec(n_pools, context, admission=None):
+    args = {"n_pools": n_pools, "context": context}
+    if admission is not None:
+        args["admission"] = admission
+    return {"class": "phitoken.markov.PrunedPools", "args": args}
 
 
 def interpolated(order, discount=0.75, concentration=1.0, exclude_children=True,
                  exclude_late_children=False, pruner=None, pools=None, **counter_args):
     """A streaming Markov model with order symbols of context and the
     interpolated estimator. pruner is None (prune_to_size) or a spec, e.g.
-    ENTROPY_PRUNER. pools is None or (n_pools, context), which gives the
+    ENTROPY_PRUNER. pools is None or (n_pools, context[, admission]), which gives the
     unrepresented counts out by PrunedPools instead of exclusion."""
     if pools is not None:
         counter_args["pools"] = pools_spec(*pools)
@@ -144,6 +147,13 @@ CONFIGS = {
     #enwik9[0:8MiB] train-test, where its estimator tuning agreed)
     "interp-o6-cap1M-refill-pools64k-j2-admit2-d0.6-c24": interpolated(
         6, discount=0.6, concentration=24.0, pools=(2**16, 2), min_count_to_extend=2, **CAP_1M, **REFILL
+    ),
+    #the continuations refused by admission in one global pool of their own
+    #instead of the hashed pools (2.1526 vs 2.1691 bits/byte on
+    #enwik9[0:8MiB] train-test, the same tuned estimator parameters)
+    "interp-o6-cap1M-refill-pools64k-j2-admit2-global-d0.6-c24": interpolated(
+        6, discount=0.6, concentration=24.0, pools=(2**16, 2, "global"), min_count_to_extend=2,
+        **CAP_1M, **REFILL
     ),
     "longest-o4": longest_match(4),
     #train-test protocol only (python -m benchmarks run ... --train-length ...)

@@ -106,11 +106,11 @@ class MarkovNode(object):
         for i, symbol in enumerate(seq):
             child = node.children.get(symbol)
             if child is None:
-                if ((max_new_nodes is not None) and n_created >= max_new_nodes) or (
-                        i and node.N < min_count_to_extend):
+                refused = i and node.N < min_count_to_extend
+                if refused or ((max_new_nodes is not None) and n_created >= max_new_nodes):
                     node.unrepresented += 1
                     if pools is not None:
-                        pools.add(node, i, seq[max(0, i - pools.context):i], symbol, 1)
+                        pools.add(node, i, seq[max(0, i - pools.context):i], symbol, 1, refused)
                     return n_created
                 child = node.make_child()
                 node.children[symbol] = child
@@ -166,15 +166,26 @@ class PrunedPools(object):
     counts[i] is {symbol: count} for pool i (None while empty) and totals[i]
     the sum of its counts. Every node with an unrepresented count from the
     pruning functions or counters given these pools has a nonempty pool.
+
+    With admission set, the continuations refused a node by
+    min_count_to_extend (those out of a node whose N was below it, at most
+    min_count_to_extend - 1 per node) go to separate admission pools
+    instead, admission_counts and admission_totals: one global pool
+    ("global"), or one for each of the n_pools ("hashed", indexed like the
+    other pools). The counter sets min_count_to_extend here, so the
+    estimators know how many of a node's unrepresented counts are in them.
     """
 
-    def __init__(self, n_pools=2**14, context=2):
+    def __init__(self, n_pools=2**14, context=2, admission=None):
         """
         n_pools: int
           the number of pools the nodes are hashed into.
         context: int
           the number of most recent symbols of a node's path (along with its
           depth) which decide its pool.
+        admission: None, "global" or "hashed"
+          keep the continuations refused by min_count_to_extend in their own
+          pools, see above.
         """
         if n_pools < 1:
             raise ValueError("n_pools must be at least 1")
@@ -184,6 +195,13 @@ class PrunedPools(object):
         self.context = context
         self.counts = [None]*n_pools
         self.totals = [0]*n_pools
+        if admission not in (None, "global", "hashed"):
+            raise ValueError("admission must be None, 'global' or 'hashed'")
+        self.admission = admission
+        n_admission = 0 if admission is None else (1 if admission == "global" else n_pools)
+        self.admission_counts = [None]*n_admission
+        self.admission_totals = [0]*n_admission
+        self.min_count_to_extend = 1
 
     def pool_index(self, depth, suffix):
         """The pool of a node of the given depth whose path ends with suffix
@@ -193,27 +211,63 @@ class PrunedPools(object):
         #ints and tuples of them hash the same in every process
         return hash((depth,) + tuple(suffix)) % self.n_pools
 
-    def add(self, node, depth, suffix, symbol, count):
+    def set_min_count_to_extend(self, min_count_to_extend):
+        """Called by the counter filling these pools."""
+        self.min_count_to_extend = min_count_to_extend
+
+    def add(self, node, depth, suffix, symbol, count, refused=False):
         """Count count unrepresented continuations of node (of the given
-        depth, with path ending in suffix) as symbol. The caller adds them to
+        depth, with path ending in suffix) as symbol. refused: they were
+        refused a node by min_count_to_extend. The caller adds them to
         node.unrepresented."""
         pool = node.pool
         if pool is None:
             pool = node.pool = self.pool_index(depth, suffix)
-        counts = self.counts[pool]
+        if refused and self.admission is not None:
+            all_counts, totals = self.admission_counts, self.admission_totals
+            if self.admission == "global":
+                pool = 0
+        else:
+            all_counts, totals = self.counts, self.totals
+        counts = all_counts[pool]
         if counts is None:
-            counts = self.counts[pool] = {}
+            counts = all_counts[pool] = {}
         counts[symbol] = counts.get(symbol, 0) + count
-        self.totals[pool] += count
+        totals[pool] += count
+
+    def n_refused(self, node, depth):
+        """How many of node's unrepresented counts are in the admission
+        pools (0 without them)."""
+        if self.admission is None or depth == 0:
+            return 0
+        return min(node.unrepresented, node.continuation_count, self.min_count_to_extend - 1)
 
     def stats(self):
-        return {
+        stats = {
             "pools": sum(1 for c in self.counts if c is not None),
             "pool_entries": sum(len(c) for c in self.counts if c is not None),
         }
+        if self.admission is not None:
+            stats["admission_pools"] = sum(1 for c in self.admission_counts if c is not None)
+            stats["admission_pool_entries"] = sum(len(c) for c in self.admission_counts if c is not None)
+        return stats
 
     def __repr__(self):
-        return "PrunedPools(n_pools={}, context={})".format(self.n_pools, self.context)
+        return "PrunedPools(n_pools={}, context={}, admission={!r})".format(
+            self.n_pools, self.context, self.admission)
+
+
+class _MixedPool(object):
+    """Two pools as one, for a node with unrepresented counts in both the
+    pruned and admission pools: get gives the weighted sum of the counts
+    (and the level's pool_weight is 1)."""
+    __slots__ = ("a", "wa", "b", "wb")
+
+    def __init__(self, a, wa, b, wb):
+        self.a, self.wa, self.b, self.wb = a, wa, b, wb
+
+    def get(self, symbol, default=0):
+        return self.wa*self.a.get(symbol, 0) + self.wb*self.b.get(symbol, 0)
 
 
 def _child_suffix(suffix, symbol, context):
@@ -1150,14 +1204,29 @@ class InterpolatedEstimator(object):
         if self.pools is not None:
             pool, pool_weight = None, 0.0
             if unrepresented:
+                pools = self.pools
                 index = node.pool
-                counts = None if index is None else self.pools.counts[index]
-                if counts:
+                refused = pools.n_refused(node, depth)
+                if refused:
+                    a_index = 0 if pools.admission == "global" else index
+                    a_counts = None if a_index is None else pools.admission_counts[a_index]
+                    if a_counts:
+                        unrepresented -= refused
+                    else:
+                        refused = 0
+                counts = None if index is None else pools.counts[index]
+                if unrepresented and counts:
                     to_lower = self.pool_discounts[min(depth, len(self.pool_discounts) - 1)]*unrepresented
                     shared += to_lower
-                    pool, pool_weight = counts, (unrepresented - to_lower)/self.pools.totals[index]
+                    pool, pool_weight = counts, (unrepresented - to_lower)/pools.totals[index]
                 else:
                     shared += unrepresented
+                if refused:
+                    a_weight = refused/pools.admission_totals[a_index]
+                    if pool is None:
+                        pool, pool_weight = a_counts, a_weight
+                    else:
+                        pool, pool_weight = _MixedPool(pool, pool_weight, a_counts, a_weight), 1.0
             return (children, discount, shared, shared, None, n_continued + concentration, pool, pool_weight)
         if unrepresented and self.exclude_children:
             if vocab_size is not None:
@@ -1438,6 +1507,8 @@ class _SizeLimited(object):
         self.full_prune_fraction = full_prune_fraction
         self.pruner = pruner
         self.pools = pools
+        if pools is not None:
+            pools.set_min_count_to_extend(getattr(self, "min_count_to_extend", 1))
         self.prune_threshold = None
         self._set_prune_threshold(prune_threshold)
         self.n_nodes = None
@@ -1708,11 +1779,11 @@ class SuffixCounter(_SizeLimited):
                 node.terminal_count -= 1
             child = node.children.get(symbol)
             if child is None:
-                if ((max_new_nodes is not None) and n_created >= max_new_nodes) or (
-                        depth and node.N < min_count):
+                refused = depth and node.N < min_count
+                if refused or ((max_new_nodes is not None) and n_created >= max_new_nodes):
                     node.unrepresented += 1
                     if self.pools is not None:
-                        self._pool_unrepresented(node, depth, symbol)
+                        self._pool_unrepresented(node, depth, symbol, refused)
                     continue
                 child = node.make_child()
                 node.children[symbol] = child
@@ -1727,13 +1798,13 @@ class SuffixCounter(_SizeLimited):
             self._find_open_windows()
         return n_created
 
-    def _pool_unrepresented(self, node, depth, symbol):
+    def _pool_unrepresented(self, node, depth, symbol, refused=False):
         """Add a continuation of the node of the open window of the given
         depth (before symbol is added to the history) to its pool."""
         history = self._history
         k = min(depth, self.pools.context)
         suffix = [history[i] for i in range(len(history) - k, len(history))]
-        self.pools.add(node, depth, suffix, symbol, 1)
+        self.pools.add(node, depth, suffix, symbol, 1, refused)
 
     def _find_open_windows(self):
         """Re-find the nodes of the open windows after a prune, closing the
