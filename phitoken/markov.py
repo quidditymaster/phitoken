@@ -257,19 +257,6 @@ class PrunedPools(object):
             self.n_pools, self.context, self.admission)
 
 
-class _MixedPool(object):
-    """Two pools as one, for a node with unrepresented counts in both the
-    pruned and admission pools: get gives the weighted sum of the counts
-    (and the level's pool_weight is 1)."""
-    __slots__ = ("a", "wa", "b", "wb")
-
-    def __init__(self, a, wa, b, wb):
-        self.a, self.wa, self.b, self.wb = a, wa, b, wb
-
-    def get(self, symbol, default=0):
-        return self.wa*self.a.get(symbol, 0) + self.wb*self.b.get(symbol, 0)
-
-
 def _child_suffix(suffix, symbol, context):
     """The last context symbols of a child's path, from its parent's."""
     if context == 0:
@@ -1145,11 +1132,13 @@ class InterpolatedEstimator(object):
 
     #A chain of context nodes is turned into levels, one tuple per node with
     #observed continuations, (children, discount, child_weight, other_weight,
-    #late_weights, total, pool, pool_weight), from which the probability of
-    #any symbol follows in one pass. late_weights is None or {symbol:
-    #weight} for the children with their own share of the unrepresented
-    #count. pool is None or the node's pool counts {symbol: count}, which
-    #add pool_weight*count to the numerator of the symbol.
+    #late_weights, total, pool, pool_weight, admission_pool,
+    #admission_weight), from which the probability of any symbol follows in
+    #one pass. late_weights is None or {symbol: weight} for the children
+    #with their own share of the unrepresented count. pool and
+    #admission_pool are None or the node's pool counts {symbol: count},
+    #which add pool_weight*count (admission_weight*count) to the numerator
+    #of the symbol.
 
     def _weights_from(self, shared, unrepresented, late, other_mass):
         """(child_weight, other_weight, late_weights), see the levels."""
@@ -1203,10 +1192,14 @@ class InterpolatedEstimator(object):
         unrepresented = node.unrepresented
         if self.pools is not None:
             pool, pool_weight = None, 0.0
+            admission_pool, admission_weight = None, 0.0
             if unrepresented:
                 pools = self.pools
                 index = node.pool
-                refused = pools.n_refused(node, depth)
+                #pools.n_refused inline
+                refused = 0
+                if depth and pools.admission is not None:
+                    refused = min(unrepresented, n_continued, pools.min_count_to_extend - 1)
                 if refused:
                     a_index = 0 if pools.admission == "global" else index
                     a_counts = None if a_index is None else pools.admission_counts[a_index]
@@ -1222,12 +1215,10 @@ class InterpolatedEstimator(object):
                 else:
                     shared += unrepresented
                 if refused:
-                    a_weight = refused/pools.admission_totals[a_index]
-                    if pool is None:
-                        pool, pool_weight = a_counts, a_weight
-                    else:
-                        pool, pool_weight = _MixedPool(pool, pool_weight, a_counts, a_weight), 1.0
-            return (children, discount, shared, shared, None, n_continued + concentration, pool, pool_weight)
+                    admission_pool = a_counts
+                    admission_weight = refused/pools.admission_totals[a_index]
+            return (children, discount, shared, shared, None, n_continued + concentration,
+                    pool, pool_weight, admission_pool, admission_weight)
         if unrepresented and self.exclude_children:
             if vocab_size is not None:
                 late, other_mass = self._uniform_lower_terms(node, vocab_size)
@@ -1241,7 +1232,7 @@ class InterpolatedEstimator(object):
             weights = self._weights_from(shared, unrepresented, late, other_mass)
         else:
             weights = self._weights_from(shared, unrepresented, (), 0.0)
-        return (children, discount) + weights + (n_continued + concentration, None, 0.0)
+        return (children, discount) + weights + (n_continued + concentration, None, 0.0, None, 0.0)
 
     def extend_levels(self, levels, depth, node, vocab_size=None):
         """levels with the context node of the given depth added on top."""
@@ -1272,7 +1263,7 @@ class InterpolatedEstimator(object):
                 j -= 1
             prob = 1.0/vocab_size if j < 0 else memo[j][symbol]
             for i in range(j + 1, len(levels)):
-                children, discount, child_weight, other_weight, late_weights, total, pool, pool_weight = levels[i]
+                children, discount, child_weight, other_weight, late_weights, total, pool, pool_weight, admission_pool, admission_weight = levels[i]
                 child = children.get(symbol)
                 if child is None:
                     prob = other_weight*prob
@@ -1283,6 +1274,8 @@ class InterpolatedEstimator(object):
                     prob = max(child.N - discount, 0) + weight*prob
                 if pool is not None:
                     prob += pool_weight*pool.get(symbol, 0)
+                if admission_pool is not None:
+                    prob += admission_weight*admission_pool.get(symbol, 0)
                 prob /= total
                 memo[i][symbol] = prob
             return prob
@@ -1293,7 +1286,7 @@ class InterpolatedEstimator(object):
             top = len(levels) - 1
             known = memo[top]
             below = memo[top - 1] if top > 0 else None
-            top_children, discount, child_weight, other_weight, late_weights, total, pool, pool_weight = levels[top]
+            top_children, discount, child_weight, other_weight, late_weights, total, pool, pool_weight, admission_pool, admission_weight = levels[top]
             out = []
             for symbol in children:
                 prob = known.get(symbol)
@@ -1312,6 +1305,8 @@ class InterpolatedEstimator(object):
                             prob = max(child.N - discount, 0) + weight*prev
                         if pool is not None:
                             prob += pool_weight*pool.get(symbol, 0)
+                        if admission_pool is not None:
+                            prob += admission_weight*admission_pool.get(symbol, 0)
                         prob /= total
                         known[symbol] = prob
                 out.append(prob)
@@ -1328,7 +1323,7 @@ class InterpolatedEstimator(object):
     @staticmethod
     def _level_prob(levels, symbol, vocab_size):
         prob = 1.0/vocab_size
-        for children, discount, child_weight, other_weight, late_weights, total, pool, pool_weight in levels:
+        for children, discount, child_weight, other_weight, late_weights, total, pool, pool_weight, admission_pool, admission_weight in levels:
             child = children.get(symbol)
             if child is None:
                 prob = other_weight*prob
@@ -1339,6 +1334,8 @@ class InterpolatedEstimator(object):
                 prob = max(child.N - discount, 0) + weight*prob
             if pool is not None:
                 prob += pool_weight*pool.get(symbol, 0)
+            if admission_pool is not None:
+                prob += admission_weight*admission_pool.get(symbol, 0)
             prob /= total
         return prob
 
