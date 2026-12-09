@@ -16,7 +16,10 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest"]
+dev = [
+    "pytest",
+    "sentencepiece>=0.2.2",
+]
 
 [tool.setuptools]
 packages = ["phitoken"]
