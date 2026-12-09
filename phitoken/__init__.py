@@ -2,6 +2,7 @@ from . import sequence_models
 from .dirichlet import expected_kl
 from .special_symbols import SpecialSymbol, is_special
 from .splitters import ByteSplitter
+from .text_transforms import Metaspace
 from .partition_optimization import PartitionOptimizer
 from .index_lookup import IndexLookup
 from .encoder_chain import EncoderChain
